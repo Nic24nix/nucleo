@@ -3,77 +3,99 @@
 Cada milestone termina obrigatoriamente com:
 1. Build sem warnings (`cargo build` + `cargo clippy -- -D warnings`).
 2. Execução no QEMU com saída capturada pela porta série.
-3. Execução dos testes unitários e de smoke test.
+3. Execução dos testes unitários e smoke test.
 4. Commit Git com mensagem clara (`feat(mX): ...`).
 
 ---
 
 ## M1 — Boot + Serial "Hello kernel"
-- Estrutura do workspace Cargo, `Makefile`, linker script `kernel/linker/x86_64.ld`.
-- Contrato de boot Limine (`arch/x86_64/boot.rs`).
+- Workspace Cargo, `Makefile`, linker script `kernel/linker/x86_64.ld`.
+- Contrato de boot Limine Base Rev. 3 (`arch/x86_64/boot.rs`) com `PAGING_MODE` (4-level), `STACK_SIZE`, `HHDM`, `MEMMAP`, `EXECUTABLE_ADDRESS`, `EXECUTABLE_CMDLINE`, `FRAMEBUFFER`, `MODULE`, `RSDP`.
+- `_start` carrega stack própria alinhada a 16 bytes (compensando o endereço de retorno `0` empurrado pelo Limine).
 - Driver UART 16550 precoce (`arch/x86_64/serial.rs`).
 - Logger `klog!` com níveis e buffer circular (`lib/log.rs`).
 - GDT, TSS (com IST para `#DF`/`#NMI`/`#MC`) e IDT base (handlers de exceção com dump de registos).
 - `panic_handler` que imprime pela porta série e entra em halt.
-- **Critério de saída:** QEMU imprime `"Hello kernel"` pela porta série, dump do memory map e não faz triple fault (incluindo teste de `#BP` / `int3`).
+- **Critério de saída:** QEMU imprime `"Hello kernel"` pela porta série, dump do memory map e offset dinâmico da HHDM, e não faz triple fault (incluindo teste de `#BP` / `int3`).
 
-## M2 — Memória (PMM, Paging, Heap)
-- Parser/normalizador do memory map (`mm/memmap.rs`).
-- Alocador físico **buddy** (`mm/pmm.rs`) com testes unitários no host.
+## M2 — Memória (PMM Buddy, Paging, Heap, PAT)
+- Parser/cópia do memory map (`mm/memmap.rs`).
+- Alocador físico **buddy** desde o início (`mm/pmm.rs`) com testes unitários no host.
 - Paging de 4 níveis com `W^X` estrito (`NX` ligado), novo `PML4` mestre, `AddressSpace` (`arch/x86_64/paging.rs`, `mm/vmm.rs`).
-- Reclaim da região `BootloaderReclaimable`.
+- Configuração de **`IA32_PAT`** para Write-Combining (WC) no framebuffer.
+- Mapeamento explícito de `ACPI_RECLAIMABLE` / RSDP (físico em Limine Rev. 3).
+- **Reclaim de `BootloaderReclaimable` apenas após** estar na `PML4` e stack próprias e de ter copiado memory map, info do framebuffer e módulos (`initramfs`).
 - Heap do kernel: slab caches + fallback buddy (`mm/heap.rs`) ligado ao `#[global_allocator]`.
 - Ativação de `SMEP`/`SMAP` se suportados.
-- **Critério de saída:** alocar/libertar milhares de frames e objetos `Box`/`Vec` no QEMU; teste de escrita em `.rodata` dispara `#PF` limpo (sem corromper).
+- **Critério de saída:** alocar/libertar milhares de frames e objetos `Box`/`Vec` no QEMU; teste de escrita em `.rodata` dispara `#PF` limpo.
 
-## M3 — Interrupções e Tempo
+## M3 — Interrupções, Tempo e `PerCpu` inicial
+- Estrutura **`PerCpu`** (1 CPU, BSP) com `GS_BASE`, `current_thread`, `preempt_count` e `tss`.
 - Desativar PIC 8259 legado.
-- Parser ACPI mínimo: RSDP → RSDT/XSDT → MADT + HPET (`arch/x86_64/acpi.rs`).
-- Inicialização de LAPIC e IOAPIC (`arch/x86_64/apic.rs`).
+- Parser ACPI mínimo: RSDP (mapeado explicitamente) → RSDT/XSDT → MADT + HPET (`arch/x86_64/acpi.rs`).
+- Mapeamento MMIO explícito e inicialização de LAPIC e IOAPIC (`arch/x86_64/apic.rs`).
 - Relógio monotónico via HPET com fallback TSC (`arch/x86_64/hpet.rs`).
 - Calibração do timer LAPIC (tick preemptivo de 10 ms).
-- **Critério de saída:** QEMU mostra ticks periódicos com timestamps monotónicos crescentes em milissegundos e contagem exata de interrupções.
+- **Critério de saída:** QEMU mostra ticks periódicos com timestamps monotónicos crescentes em ms e contagem exata de interrupções.
 
 ## M4 — Scheduler + Threads de Kernel
-- Primitivas de sincronização: `SpinLock`, `IrqSpinLock`, `Mutex`, `Semaphore` (`lib/sync.rs`).
-- `WaitQueue`, `Thread`, `Process`, `TaskContext` e troca de contexto em asm (`sched/`).
-- Interface `SchedulerPolicy` + implementação Round-Robin com prioridades.
+- Primitivas de sincronização: `SpinLock` (desativa preempção via `PerCpu.preempt_count`), `IrqSpinLock`, `Mutex`, `Semaphore` (`lib/sync.rs`).
+- `WaitQueue`, `Thread`, `Process`, `TaskContext` (callee-saved + `RSP` + `CR3` + **FPU/SSE `FXSAVE`/`XSAVE`** + **`FS_BASE`**) e troca de contexto em asm (`sched/`).
+- Interface `SchedulerPolicy` + Round-Robin com filas de prioridade.
 - Kernel stacks alocadas com guard page não mapeada abaixo.
-- **Critério de saída:** 3+ kernel threads com prioridades distintas correm preemptivamente no QEMU, demonstrando `yield`, `sleep` e exclusão mútua com `Mutex`/`Semaphore`.
+- **Critério de saída:** 3+ kernel threads com prioridades distintas correm preemptivamente no QEMU, demonstrando `yield`, `sleep`, exclusão mútua e preservação de estado FPU/SSE.
 
-## M5 — Syscalls + Userspace Ring 3 + ELF Loader
-- Configuração `SYSCALL`/`SYSRET` + stub asm (`arch/x86_64/syscall.rs`).
-- Validação de ponteiros de utilizador e cópia segura (`mm/uaccess.rs`).
-- Carregador ELF64 estático com validação `W^X` e construção de stack System V (`elf/`).
-- Syscalls iniciais: `write`, `exit`, `exit_group`, `getpid`, `getppid`, `gettid`, `sched_yield`, `brk`, `mmap`, `munmap`, `mprotect`, `clock_gettime`, `nanosleep`, `fork`/`clone`, `execve`, `wait4`.
-- Binário mínimo de teste em userspace: `tests/user-hello/`.
-- **Critério de saída:** o kernel carrega `user-hello` em ring 3, o binário imprime mensagem via `write`, consulta `getpid`/`clock_gettime`, testa `mmap`/`fork`/`wait4` e termina com `exit(0)`. Teste negativo: ponteiro inválido em `write` retorna `-EFAULT` sem panic.
+## M5 — Syscalls, Userspace Ring 3 e ELF Loader
+Durante todo o M5, o binário de teste `user-hello` é **embutido no kernel via `include_bytes!`** (até o VFS existir no M6).
 
-## M6 — VFS + initramfs + devfs + tmpfs
+### M5a — Ring 3 + `SYSCALL`/`SYSRET` + `write`/`exit`
+- Configuração `SYSCALL`/`SYSRET` + stub asm que preserva todos os registos exceto `RAX`, `RCX`, `R11`.
+- Validação de ponteiros de utilizador (`mm/uaccess.rs`).
+- Syscalls: `write` (consola), `exit`, `exit_group`, `getpid`, `getppid`, `gettid`, `sched_yield`, `clock_gettime`, `nanosleep`, `arch_prctl`, `set_tid_address`.
+- **Critério de saída:** salta para `user-hello` em ring 3 (binário plano/embutido), imprime via `write`, valida `getpid`/`clock_gettime`, testa ponteiro inválido (`-EFAULT`) e termina com `exit(0)`.
+
+### M5b — ELF64 Loader + `brk`/`mmap`
+- Carregador ELF64 estático (com validação `W^X` e rejeição de `PT_INTERP`) e stack inicial System V (`argc`, `argv`, `envp`, `auxv`).
+- Syscalls: `brk`, `mmap`, `munmap`, `mprotect`.
+- **Critério de saída:** carrega `user-hello` ELF64 a partir de `include_bytes!`, aloca/liberta páginas via `brk` e `mmap`/`munmap` e valida `mprotect`.
+
+### M5c — `fork`/`clone`/`execve`/`wait4`/`futex`
+- Syscalls: `fork`, `clone`, `execve` (a partir de tabela embutida até M6), `wait4`, `futex` básico.
+- **Critério de saída:** processo pai faz `fork()`, filho faz `execve()`/`exit(42)`, pai recolhe estado `42` via `wait4()`.
+
+## M6 — VFS + `tmpfs` + `initramfs` (extraído) + `devfs`
 - Core VFS (`Inode`, `Dentry`, `FileOps`, `MountTable`, resolução de paths).
-- Backend `initramfs` (`cpio` `newc`, só leitura) carregado como módulo Limine.
-- Backend `tmpfs` (leitura/escrita em memória).
-- Backend `devfs` (`/dev/null`, `/dev/zero`, `/dev/console`, `/dev/tty`, `/dev/ttyS0`).
-- Syscalls: `open`, `close`, `read`, `write` (via VFS), `lseek`, `stat`, `fstat`, `dup`, `dup2`, `getcwd`, `chdir`, `mkdir`, `rmdir`, `unlink`, `getdents64`, `ioctl`.
-- **Critério de saída:** `user-hello` é carregado **a partir do initramfs** via VFS, lê ficheiro, cria/escreve/lê em `/tmp`, escreve em `/dev/console` e lista diretórios.
+- **`tmpfs` montado em `/`**; **`initramfs`** (`cpio` `newc`, módulo Limine) **extraído para `/`**, deixando a raiz gravável.
+- **`devfs`** montado em `/dev`: `null`, `zero`, `console`, `tty`, `ttyS0`.
+- Syscalls: `open`, `openat`, `close`, `read`, `write` (via VFS), `readv`, `writev`, `lseek`, `stat`, `fstat`, `lstat`, `newfstatat`, `access`, `fcntl`, `dup`, `dup2`, `getcwd`, `chdir`, `mkdir`, `rmdir`, `unlink`, `rename`, `readlink`, `mount`, `getdents64`, `ioctl`, `uname`, `getuid`, `geteuid`, `getgid`, `getegid`.
+- **Critério de saída:** `user-hello` é carregado a partir de `/` (VFS), cria/escreve/lê/renomeia ficheiros em `/` e `/tmp`, lê `/dev/zero`, escreve em `/dev/console` e lista diretórios.
 
-## M7 — Framework de Drivers (PCI, virtio-blk, teclado, framebuffer)
+## M7 — Framework de Drivers e TTY
 - `Device`, `Bus`, `Driver`, `DriverRegistry` (`drivers/registry.rs`).
-- Consola linear framebuffer com fonte bitmap 8×16 + ANSI básico (`/dev/fb0`).
+- Consola linear framebuffer mapeada com **PAT WC** + fonte bitmap 8×16 + ANSI básico (`/dev/fb0`).
 - Driver teclado PS/2 (IRQ1, scancode set 1, `/dev/kbd`).
-- Enumeração PCI (config space, BARs, classes, IRQs).
-- Driver `virtio-blk` (virtqueue DMA, leitura/escrita de setores, `/dev/vda`).
-- **Critério de saída:** QEMU lista dispositivos PCI, lê/escreve setores num disco virtio-blk de teste e verifica integridade, inicializa teclado PS/2 e consola framebuffer.
+- Subsistema **TTY / line discipline** (`termios`, modo canónico/raw, eco local, edição de linha, `ioctl` de `termios`, preparação para `Ctrl-C`).
+- Enumeração PCI (config space, BARs, classes, IRQs) e `poll`.
+- Driver `virtio-blk` (virtqueue DMA via buddy PMM, leitura/escrita de setores, `/dev/vda`).
+- **Critério de saída:** QEMU lista dispositivos PCI, lê/escreve setores em `/dev/vda` e verifica integridade, inicializa teclado PS/2, TTY e framebuffer.
 
-## M8 — IPC, Sinais e SMP
-- Pipes (`pipe`), `SIGPIPE`/EOF, bloqueio via `WaitQueue`.
+## M8 — IPC, Sinais e RCU (single-CPU)
+- Pipes (`pipe`, `pipe2`), `SIGPIPE`/EOF, bloqueio via `WaitQueue`.
 - Sinais (`rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`, `kill`, `SIGCHLD`).
+- Ligação de `Ctrl-C` na line discipline do TTY ao envio de `SIGINT`.
+- `setpgid`, `setsid`, `reboot`.
 - Memória partilhada (`shmget`, `shmat`, `shmdt`).
-- RCU simples (`lib/rcu.rs`) com contadores per-CPU de época.
-- Arranque SMP de APs (mínimo `-smp 4` no QEMU), filas per-CPU, work-stealing, IPI reschedule e TLB shootdown.
-- **Critério de saída:** QEMU com `-smp 4` mostra todos os CPUs online, testa pipes entre pai/filho, entrega/handler de sinal, shm partilhada e escalonamento concorrente em múltiplos cores.
+- RCU simples (`lib/rcu.rs`) com API pronta para SMP.
+- **Critério de saída:** em single-CPU, testa pipes entre pai/filho, entrega e handler de sinais (incluindo `Ctrl-C`→`SIGINT` via TTY), memória partilhada e `rcu_read_lock`/`synchronize_rcu`.
 
-## Extensão opcional (pós-M8)
+## M9 — SMP (Multi-Core)
+- Arranque dos APs via Limine `MP` request.
+- Filas de execução per-CPU, work-stealing, IPI de reschedule.
+- TLB shootdown via IPI.
+- Sincronização `synchronize_rcu()` cross-CPU usando contadores per-CPU de época.
+- **Critério de saída:** QEMU com `-smp 4` mostra todos os 4 CPUs online, escalonamento concorrente, integridade sob contenção de locks e `synchronize_rcu` cross-CPU.
+
+## Extensão opcional (pós-M9)
 - Driver `ext2` em modo leitura.
 - Copy-on-Write em `fork()`.
-- Esqueleto `arch/aarch64/` para validar a portabilidade da camada de abstração.
+- Esqueleto `arch/aarch64/` para validar a portabilidade de `arch/`.
