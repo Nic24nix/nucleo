@@ -1,0 +1,14 @@
+[package]
+name = "nucleo-kernel"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "nucleo-kernel"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+# Zero third-party dependencies by design (only core, and alloc starting M2).
