@@ -1,0 +1,22 @@
+# Build artifacts
+/target/
+*.elf
+*.iso
+*.img
+*.bin
+*.o
+*.a
+*.map
+*.log
+
+# External test bootloader binaries (downloaded locally by Makefile)
+/build/
+/limine/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+*~
