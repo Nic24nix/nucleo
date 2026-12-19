@@ -1,0 +1,43 @@
+# AGENTS.md — nucleo
+
+Kernel monolítico modular em Rust no_std, x86_64 (x86_64-unknown-none), Limine Base Revision 3.
+Âmbito: APENAS o kernel. Bootloader/imagem, init, libc, shell e userland ficam para uma fase posterior.
+Repo: https://github.com/Nic24nix/nucleo (branch main). Trabalhar só em ~/nucleo no Ubuntu WSL, nunca em /mnt/c.
+
+## Documentos de referência
+docs/ARCHITECTURE.md, docs/boot-contract.md, docs/syscall-abi.md, docs/ROADMAP.md.
+Não contradigas estes docs sem avisar o utilizador.
+
+## Decisões aprovadas
+- Limine Base Revision 3.
+- Zero crates de terceiros no kernel, salvo aprovação explícita.
+- PMM buddy desde o M2, ordens 0-11, excluir o primeiro MiB.
+- ext2 read-only é opcional, só depois do M8.
+- WSL para build e QEMU.
+
+## Estado
+- M1 CONCLUÍDO: build/link, clippy/fmt limpos, QEMU BIOS mostra "Hello kernel!",
+  memory map/HHDM e int3 (#BP) recuperado sem triple fault.
+- M2 (memória) é o PRÓXIMO trabalho e ainda não foi começado.
+
+## M2 — plano aprovado
+1. Normalizar o memory map: regiões Usable arredondadas para dentro, as outras para fora.
+2. Reclaim de BootloaderReclaimable só depois de mudar para PML4 e stack próprias
+   e de copiar os dados necessários.
+3. Paging W^X/NX, HHDM em runtime, PAT com WC, SMEP/SMAP se suportados.
+4. Heap slab+buddy como #[global_allocator].
+5. Testes no host numa crate separada, perfil dev.
+6. Stress no QEMU com frames/Box/Vec, e uma escrita em .rodata que deve dar #PF limpo com dump/CR2.
+7. check_m2.sh termina após PASS.
+
+## Regras
+- Um commit por sub-passo.
+- Todo o unsafe leva um comentário // SAFETY:.
+- Zero warnings; clippy e fmt limpos.
+- Se tiveres dúvida sobre uma API, registo ou MSR, PERGUNTA. Não inventes.
+
+## Comandos
+Corre sempre build, testes e git dentro do WSL, nunca no Windows:
+wsl -d Ubuntu -e bash -lc "cd ~/nucleo && make clippy"
+Edita ficheiros só pelo caminho \\wsl.localhost\Ubuntu\home\nicolas\nucleo.
+Alvos: make clippy, make fmt, make run-headless.
