@@ -8,4 +8,5 @@
 #![deny(warnings)]
 #![deny(missing_docs)]
 
+pub mod buddy;
 pub mod memmap;
