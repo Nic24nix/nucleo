@@ -59,6 +59,7 @@ test: run-headless
 
 clippy:
 	cargo clippy -p nucleo-kernel $(CARGO_FLAGS) -- -D warnings
+	cargo clippy -p nucleo-mm -p nucleo-host-tests -- -D warnings
 
 fmt:
 	cargo fmt --all -- --check

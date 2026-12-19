@@ -218,10 +218,7 @@ fn align_outward(region: MemoryRegion) -> Result<Option<MemoryRegion>, Normalize
     // highest aligned address so the protected range is not lost. If the
     // clamped range cannot be represented, return an error (never silent drop).
     let base = align_down(region.base, PAGE_SIZE);
-    let raw_end = match region.end() {
-        Some(e) => e,
-        None => u64::MAX,
-    };
+    let raw_end = region.end().unwrap_or(u64::MAX);
     let end = match align_up(raw_end, PAGE_SIZE) {
         Some(e) => e,
         None => align_down(u64::MAX, PAGE_SIZE),
