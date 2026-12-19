@@ -1,5 +1,6 @@
 use nucleo_mm::buddy::{
-    managed_span, metadata_word_count, BuddyAllocator, BuddyError, MAX_ORDER, PAGE_SIZE,
+    managed_span, metadata_word_count, BuddyAllocator, BuddyError, MAX_ORDER, ORDER_COUNT,
+    PAGE_SIZE,
 };
 use nucleo_mm::memmap::{normalize, MemoryKind, MemoryRegion, RegionBuf};
 
@@ -26,6 +27,12 @@ fn make_allocator(regions: &[MemoryRegion]) -> (BuddyAllocator<'static>, u64, us
         }
     }
     (buddy, base, span_frames)
+}
+
+fn manual_allocator(base: u64, span_frames: usize) -> BuddyAllocator<'static> {
+    let words = span_frames.div_ceil(64) * (ORDER_COUNT * 2 + 1);
+    let storage = vec![0u64; words].leak();
+    BuddyAllocator::new(storage, base, span_frames)
 }
 
 #[derive(Clone)]
@@ -295,4 +302,84 @@ fn property_random_alloc_free_sequences() {
         buddy.free(addr, order).expect("final free");
     }
     assert_eq!(buddy.free_frames(), initial);
+}
+
+#[test]
+fn new_with_undersized_storage_is_empty_and_safe() {
+    // Required for 16 frames: 1 word per bitmap * (12 free + 12 alloc + 1 managed) = 25.
+    let mut storage = vec![0u64; 1];
+    let mut buddy = BuddyAllocator::new(&mut storage, 0x20_0000, 16);
+
+    assert_eq!(buddy.base(), 0x20_0000);
+    assert_eq!(buddy.free_frames(), 0);
+    assert_eq!(buddy.total_managed_frames(), 0);
+    assert!(buddy.alloc(0).is_none());
+
+    buddy.add_usable_region(0x20_0000, 0x1_0000);
+    assert_eq!(buddy.free_frames(), 0);
+    assert_eq!(buddy.total_managed_frames(), 0);
+}
+
+#[test]
+fn add_usable_region_outside_span() {
+    let base = 0x20_0000;
+    let mut buddy = manual_allocator(base, 16);
+
+    // Fully below span (but above 1 MiB): ignored.
+    buddy.add_usable_region(0x10_0000, 0x1_0000);
+    assert_eq!(buddy.free_frames(), 0);
+
+    // Fully above span: ignored.
+    buddy.add_usable_region(0x30_0000, 0x1_0000);
+    assert_eq!(buddy.free_frames(), 0);
+
+    // Crosses the end: only page 0x20f000 lies inside the span.
+    buddy.add_usable_region(0x20_f000, 0x2_000);
+    assert_eq!(buddy.free_frames(), 1);
+    assert_eq!(buddy.total_managed_frames(), 1);
+    assert_eq!(buddy.alloc(0), Some(0x20_f000));
+}
+
+#[test]
+fn add_usable_region_ignores_overlapping_frames() {
+    let base = 0x20_0000;
+    let mut buddy = manual_allocator(base, 64);
+
+    // First add a small order-2 block (frames 0..4).
+    buddy.add_usable_region(base, 0x4_000);
+    assert_eq!(buddy.total_managed_frames(), 4);
+    assert_eq!(buddy.free_frames(), 4);
+    assert_eq!(buddy.free_blocks(2), 1);
+
+    // Then add a larger region containing it: overlapping frames must not be
+    // counted a second time. Only 60 new frames are added.
+    buddy.add_usable_region(base, 0x4_0000);
+    assert_eq!(buddy.total_managed_frames(), 64);
+    assert_eq!(buddy.free_frames(), 64);
+
+    // Re-adding a subset of an already managed block is a no-op.
+    buddy.add_usable_region(base, 0x1_000);
+    assert_eq!(buddy.total_managed_frames(), 64);
+    assert_eq!(buddy.free_frames(), 64);
+}
+
+#[test]
+fn add_usable_region_rounds_unaligned_bounds_inward() {
+    let base = 0x20_0000;
+    let mut buddy = manual_allocator(base, 64);
+
+    // [0x200001, 0x203000) -> [0x201000, 0x203000): two frames.
+    buddy.add_usable_region(base + 1, 0x2_fff);
+    // [0x204000, 0x205fff) -> [0x204000, 0x205000): one frame.
+    buddy.add_usable_region(base + 0x4_000, 0x1_fff);
+
+    assert_eq!(buddy.total_managed_frames(), 3);
+    assert_eq!(buddy.free_frames(), 3);
+
+    let mut addrs = Vec::new();
+    while let Some(addr) = buddy.alloc(0) {
+        addrs.push(addr);
+    }
+    addrs.sort_unstable();
+    assert_eq!(addrs, vec![base + 0x1_000, base + 0x2_000, base + 0x4_000]);
 }

@@ -3,6 +3,10 @@
 //! Pure bitmap-based allocator. No unsafe code, no heap, no dependencies.
 //! The caller provides metadata storage (`&mut [u64]`) sized via
 //! [`metadata_word_count`].
+//!
+//! `alloc` scans free bitmaps linearly: worst case O(span_frames / 2^order) probes plus O(MAX_ORDER) splitting work.
+//! `free` walks at most MAX_ORDER levels and checks up to 2^MAX_ORDER frame bits; it is linear, not logarithmic.
+//! Neither operation is logarithmic in the managed frame count.
 
 use crate::memmap::{MemoryRegion, PAGE_SIZE as MEMMAP_PAGE_SIZE};
 
@@ -113,6 +117,8 @@ impl<'a> BuddyAllocator<'a> {
     /// Adds a usable physical region. Regions below 1 MiB are excluded/cut.
     ///
     /// The region is clipped to the allocator span `[base, base + span_frames*PAGE_SIZE)`.
+    /// Unaligned bounds are rounded inward (`base` up, `end` down). Frames already
+    /// managed are ignored, so overlapping regions never double-count free frames.
     pub fn add_usable_region(&mut self, base: u64, len: u64) {
         let Some(end) = base.checked_add(len) else {
             return;
@@ -159,7 +165,8 @@ impl<'a> BuddyAllocator<'a> {
                 let aligned = frame_idx.is_multiple_of(block_frames);
                 let fits = remaining >= block_bytes;
                 let in_span = frame_idx + block_frames <= self.span_frames;
-                if aligned && fits && in_span {
+                let unmanaged = self.block_is_unmanaged(frame_idx, block_frames);
+                if aligned && fits && in_span && unmanaged {
                     chosen = Some(order);
                     break;
                 }
@@ -178,13 +185,6 @@ impl<'a> BuddyAllocator<'a> {
             };
 
             let block_frames = 1usize << order;
-            if self.block_is_managed(frame_idx, block_frames) {
-                start = match start.checked_add(PAGE_SIZE << order) {
-                    Some(v) => v,
-                    None => return,
-                };
-                continue;
-            }
             if !self.get_free(order, frame_idx) && !self.get_alloc(order, frame_idx) {
                 self.set_free(order, frame_idx, true);
                 self.free_counts[order] += 1;
@@ -346,6 +346,21 @@ impl<'a> BuddyAllocator<'a> {
                 return false;
             }
             i += 1;
+        }
+        true
+    }
+
+    fn block_is_unmanaged(&self, frame_idx: usize, block_frames: usize) -> bool {
+        let Some(end) = frame_idx.checked_add(block_frames) else {
+            return false;
+        };
+        if end > self.span_frames {
+            return false;
+        }
+        for i in frame_idx..end {
+            if self.get_managed(i) {
+                return false;
+            }
         }
         true
     }
