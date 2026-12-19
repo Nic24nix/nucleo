@@ -150,6 +150,8 @@ impl Default for RegionBuf {
 pub enum NormalizeError {
     /// The normalized output would exceed [`MAX_REGIONS`].
     TooManyRegions,
+    /// A non-usable region overflowed and cannot be safely represented/clamped.
+    AddressOverflow,
 }
 
 /// Normalizes a bootloader memory map into `out`.
@@ -164,7 +166,7 @@ pub fn normalize(input: &[MemoryRegion], out: &mut RegionBuf) -> Result<(), Norm
         if region.kind.is_usable() {
             continue;
         }
-        if let Some(aligned) = align_outward(region) {
+        if let Some(aligned) = align_outward(region)? {
             non_usable.push(aligned)?;
         }
     }
@@ -201,6 +203,7 @@ pub fn normalize(input: &[MemoryRegion], out: &mut RegionBuf) -> Result<(), Norm
 }
 
 fn align_inward(region: MemoryRegion) -> Option<MemoryRegion> {
+    // Usable regions with overflow are discarded (cannot be trusted).
     let end = region.end()?;
     let base = align_up(region.base, PAGE_SIZE)?;
     let end = align_down(end, PAGE_SIZE);
@@ -210,14 +213,29 @@ fn align_inward(region: MemoryRegion) -> Option<MemoryRegion> {
     Some(MemoryRegion::new(base, end - base, region.kind))
 }
 
-fn align_outward(region: MemoryRegion) -> Option<MemoryRegion> {
-    let end = region.end()?;
+fn align_outward(region: MemoryRegion) -> Result<Option<MemoryRegion>, NormalizeError> {
+    // Non-usable regions must never be discarded on overflow: clamp to the
+    // highest aligned address so the protected range is not lost. If the
+    // clamped range cannot be represented, return an error (never silent drop).
     let base = align_down(region.base, PAGE_SIZE);
-    let end = align_up(end, PAGE_SIZE)?;
+    let raw_end = match region.end() {
+        Some(e) => e,
+        None => u64::MAX,
+    };
+    let end = match align_up(raw_end, PAGE_SIZE) {
+        Some(e) => e,
+        None => align_down(u64::MAX, PAGE_SIZE),
+    };
     if end <= base {
-        return None;
+        // Original region extended into non-representable space but clamping
+        // produced no representable page-aligned range (e.g. base is already at
+        // max aligned boundary). Dropping would lose protection: signal error.
+        if raw_end == u64::MAX {
+            return Err(NormalizeError::AddressOverflow);
+        }
+        return Ok(None);
     }
-    Some(MemoryRegion::new(base, end - base, region.kind))
+    Ok(Some(MemoryRegion::new(base, end - base, region.kind)))
 }
 
 fn cut_below_first_mib(region: MemoryRegion) -> Option<MemoryRegion> {
@@ -346,12 +364,15 @@ fn region_cmp(a: &MemoryRegion, b: &MemoryRegion) -> core::cmp::Ordering {
 }
 
 const fn align_down(value: u64, align: u64) -> u64 {
-    value & !(align - 1)
+    // Bitmask alignment for power-of-two alignments; no panics.
+    value & !align.wrapping_sub(1)
 }
 
 const fn align_up(value: u64, align: u64) -> Option<u64> {
-    match value.checked_add(align - 1) {
-        Some(v) => Some(v & !(align - 1)),
+    // No panics: uses checked/saturating arithmetic.
+    let mask = align.wrapping_sub(1);
+    match value.checked_add(mask) {
+        Some(v) => Some(v & !mask),
         None => None,
     }
 }

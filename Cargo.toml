@@ -5,6 +5,7 @@ members = ["kernel", "mm", "host-tests"]
 [profile.dev]
 panic = "abort"
 opt-level = 1
+overflow-checks = true
 
 [profile.release]
 panic = "abort"

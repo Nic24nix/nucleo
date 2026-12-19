@@ -226,12 +226,56 @@ fn returns_error_when_exceeding_max_regions_without_truncation() {
 }
 
 #[test]
-fn overflow_end_is_discarded() {
+fn overflow_end_non_usable_is_not_discarded() {
+    // Non-usable overflow must NOT be silently discarded. If it cannot be
+    // represented/clamped to a page-aligned range, normalize must error.
     let input = [r(u64::MAX - 0x100, 0x200, MemoryKind::Reserved)];
     let mut out = RegionBuf::new();
+    let err = normalize(&input, &mut out).unwrap_err();
+    assert_eq!(err, NormalizeError::AddressOverflow);
+}
+
+#[test]
+fn overflow_end_non_usable_clamps_and_cuts_usable() {
+    // A non-usable overflowing region must still protect the top of memory.
+    // base+len overflows (end not representable) but the clamped aligned end is.
+    let max_aligned = (u64::MAX / PAGE_SIZE) * PAGE_SIZE;
+    let top_page = max_aligned - PAGE_SIZE;
+    let input = [
+        usable(top_page - PAGE_SIZE, PAGE_SIZE * 2),
+        r(max_aligned - 0x100, 0x300, MemoryKind::Reserved), // end overflows
+    ];
+    let mut out = RegionBuf::new();
     normalize(&input, &mut out).unwrap();
-    // cannot compute a valid aligned end without overflow; region is dropped
-    assert!(out.as_slice().is_empty());
+    // The usable page at top_page must NOT survive because the reserved region
+    // clamps to cover it.
+    assert!(!out
+        .as_slice()
+        .iter()
+        .any(|e| e.kind == MemoryKind::Usable && e.base >= top_page));
+    assert!(out.as_slice().iter().any(|e| {
+        e.kind == MemoryKind::Reserved && e.base <= top_page && e.end().unwrap() == max_aligned
+    }));
+}
+
+#[test]
+fn align_up_overflow_on_non_usable_is_clamped() {
+    // raw_end is exactly representable but align_up(raw_end, PAGE_SIZE) overflows.
+    let base = u64::MAX - 0x1FFF;
+    let len = 0x1001; // end = u64::MAX - 0xFFE (not page aligned)
+    let input = [r(base, len, MemoryKind::BadMemory)];
+    let mut out = RegionBuf::new();
+    normalize(&input, &mut out).unwrap();
+    let expected_base = (base / PAGE_SIZE) * PAGE_SIZE;
+    let expected_end = (u64::MAX / PAGE_SIZE) * PAGE_SIZE;
+    assert_eq!(
+        out.as_slice(),
+        &[r(
+            expected_base,
+            expected_end - expected_base,
+            MemoryKind::BadMemory
+        )]
+    );
 }
 
 #[test]
