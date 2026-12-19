@@ -115,6 +115,33 @@ pub fn kernel_main(boot: &arch::BootInfo) -> ! {
     arch::cpu::trigger_breakpoint();
     kinfo!("M1 self-test passed: returned cleanly from #BP handler.");
 
+    // M2: normalize the bootloader memory map and carve out metadata for the
+    //     buddy PMM.  This must run before the buddy allocator is initialised
+    //     in the next commit, but we do it now so that the kernel has a
+    //     deterministic, page-aligned view of usable RAM.
+    // Use a fixed-size array because we are in a `no_std` context without `alloc`.
+    const MAX_MAP: usize = nucleo_mm::memmap::MAX_REGIONS;
+    let mmap: [nucleo_mm::memmap::MemoryRegion; MAX_MAP] = {
+        let mut arr = [nucleo_mm::memmap::MemoryRegion::new(0, 0, nucleo_mm::memmap::MemoryKind::Reserved); MAX_MAP];
+        let mut idx = 0;
+        for r in boot.memmap().iter().take(MAX_MAP) {
+            arr[idx] = nucleo_mm::memmap::MemoryRegion::new(r.base, r.length, nucleo_mm::memmap::MemoryKind::from_limine(r.kind as u64));
+            idx += 1;
+        }
+        arr
+    };
+    let mut out = nucleo_mm::memmap::RegionBuf::new();
+    nucleo_mm::memmap::normalize(&mmap, &mut out).expect("normalize boot memmap");
+    let normalized_len = out.entries.len();
+    // Store the normalized map and the first usable region for buddy metadata.
+    // The buddy allocator (next commit) will use `out.as_slice()` and the first
+    // region as the metadata carve-out location.
+    kdebug!(
+        "PMM: normalized {} regions (first usable at {:#x}",
+        normalized_len,
+        out.as_slice().first().map_or(0, |r| r.base)
+    );
+
     kinfo!(
         "M1 complete. Ring buffer contains {} bytes. Halting.",
         log::buffered_len()

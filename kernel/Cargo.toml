@@ -11,4 +11,5 @@ test = false
 bench = false
 
 [dependencies]
+nucleo-mm = { path = "../mm" }
 # Zero third-party dependencies by design (only core, and alloc starting M2).

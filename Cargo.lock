@@ -12,6 +12,9 @@ dependencies = [
 [[package]]
 name = "nucleo-kernel"
 version = "0.1.0"
+dependencies = [
+ "nucleo-mm",
+]
 
 [[package]]
 name = "nucleo-mm"
