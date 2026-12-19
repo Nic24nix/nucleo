@@ -286,6 +286,182 @@ fn high_address_usable_inward_overflow_is_discarded() {
     assert!(out.as_slice().is_empty());
 }
 
+fn lcg_next(state: &mut u64) -> u64 {
+    // Deterministic LCG (Numerical Recipes constants).
+    *state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+    *state
+}
+
+fn lcg_range(state: &mut u64, max: u64) -> u64 {
+    if max == 0 {
+        return 0;
+    }
+    lcg_next(state) % max
+}
+
+#[test]
+fn property_normalize_matches_naive_page_model() {
+    // No external crates: deterministic LCG. Compare normalize() to a naive
+    // per-page model over a bounded window that crosses the 1 MiB boundary.
+    const WINDOW_PAGES: usize = 96;
+    const WINDOW_BASE: u64 = 0x000F_0000;
+    const WINDOW_BYTES: u64 = WINDOW_PAGES as u64 * PAGE_SIZE;
+
+    let mut state = 0xDEAD_BEEF_CAFE_BABEu64;
+    for _case in 0..400 {
+        let n = (lcg_range(&mut state, 10) + 1) as usize;
+        let mut input: Vec<MemoryRegion> = Vec::new();
+        for _ in 0..n {
+            let kind = match lcg_range(&mut state, 6) {
+                0 => MemoryKind::Usable,
+                1 => MemoryKind::Reserved,
+                2 => MemoryKind::AcpiReclaimable,
+                3 => MemoryKind::BootloaderReclaimable,
+                4 => MemoryKind::ExecutableAndModules,
+                _ => MemoryKind::BadMemory,
+            };
+            let base_off = lcg_range(&mut state, WINDOW_BYTES + 0x3000) as i64 - 0x1000;
+            let base = (WINDOW_BASE as i64 + base_off).max(0) as u64;
+            let len = (lcg_range(&mut state, 6 * PAGE_SIZE) as u64).saturating_add(1);
+            input.push(MemoryRegion::new(base, len, kind));
+        }
+
+        let mut out = RegionBuf::new();
+        normalize(&input, &mut out).expect("normalize failed for bounded case");
+        let entries = out.as_slice();
+
+        // Sorted, aligned to 4 KiB.
+        for (i, e) in entries.iter().enumerate() {
+            assert_eq!(e.base % PAGE_SIZE, 0, "unaligned base: {e:?}");
+            assert_eq!(e.len % PAGE_SIZE, 0, "unaligned len: {e:?}");
+            assert!(e.len > 0);
+            assert!(e.end().is_some(), "overflow end: {e:?}");
+            if i > 0 {
+                assert!(entries[i - 1].base <= e.base, "not sorted: {:?}", entries);
+            }
+            // No usable page below 1 MiB.
+            if e.kind == MemoryKind::Usable {
+                assert!(e.base >= 0x0010_0000, "usable below 1MiB: {e:?}");
+            }
+        }
+
+        // No overlap between usable and non-usable.
+        for a in entries.iter().filter(|e| e.kind == MemoryKind::Usable) {
+            for b in entries.iter().filter(|e| e.kind != MemoryKind::Usable) {
+                let overlaps = a.base < b.end().unwrap() && b.base < a.end().unwrap();
+                assert!(!overlaps, "usable overlaps non-usable: {a:?} {b:?}");
+            }
+        }
+
+        // Compare against naive per-page model.
+        let mut non_usable = [false; WINDOW_PAGES];
+        let mut usable_map = [false; WINDOW_PAGES];
+        for region in &input {
+            let rbase = region.base;
+            let Some(rend) = region.end() else {
+                continue;
+            };
+            if region.kind == MemoryKind::Usable {
+                let base = ((rbase + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
+                let end = (rend / PAGE_SIZE) * PAGE_SIZE;
+                let mut p = base;
+                while p < end {
+                    if p >= WINDOW_BASE && p < WINDOW_BASE + WINDOW_BYTES {
+                        let idx = ((p - WINDOW_BASE) / PAGE_SIZE) as usize;
+                        usable_map[idx] = true;
+                    }
+                    p += PAGE_SIZE;
+                }
+            } else {
+                let base = (rbase / PAGE_SIZE) * PAGE_SIZE;
+                let end = ((rend + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
+                let mut p = base;
+                while p < end {
+                    if p >= WINDOW_BASE && p < WINDOW_BASE + WINDOW_BYTES {
+                        let idx = ((p - WINDOW_BASE) / PAGE_SIZE) as usize;
+                        non_usable[idx] = true;
+                    }
+                    p += PAGE_SIZE;
+                }
+            }
+        }
+        for i in 0..WINDOW_PAGES {
+            let page = WINDOW_BASE + (i as u64) * PAGE_SIZE;
+            let model_usable = usable_map[i] && !non_usable[i] && page >= 0x0010_0000;
+            let actual_usable = entries
+                .iter()
+                .any(|e| e.kind == MemoryKind::Usable && e.base <= page && page < e.end().unwrap());
+            assert_eq!(
+                actual_usable, model_usable,
+                "usable mismatch page {:#x} case {_case}",
+                page
+            );
+            let model_non_usable = non_usable[i];
+            let actual_non_usable = entries
+                .iter()
+                .any(|e| e.kind != MemoryKind::Usable && e.base <= page && page < e.end().unwrap());
+            assert_eq!(
+                actual_non_usable, model_non_usable,
+                "non-usable mismatch page {:#x} case {_case}",
+                page
+            );
+        }
+    }
+}
+
+#[test]
+fn normalize_real_qemu_memory_map() {
+    // Real QEMU map (from M1 log), given as [start..end).
+    let input = [
+        r(
+            0x0000_0000_0000_1000,
+            0x0005_1000,
+            MemoryKind::BootloaderReclaimable,
+        ), // 0x1000..0x52000
+        r(0x0000_0000_0005_2000, 0x0004_D000, MemoryKind::Usable), // 0x52000..0x9f000
+        r(0x0000_0000_0009_FC00, 0x0000_0400, MemoryKind::Reserved), // 0x9fc00..0xa0000
+        r(0x0000_0000_000F_0000, 0x0001_0000, MemoryKind::Reserved), // 0xf0000..0x100000
+        r(0x0000_0000_0010_0000, 0x0FDF_0000, MemoryKind::Usable), // 0x100000..0xfef0000
+        r(
+            0x0000_0000_0FEF_0000,
+            0x0000_7000,
+            MemoryKind::BootloaderReclaimable,
+        ), // 0xfef0000..0xfef7000
+        r(
+            0x0000_0000_0FEF_7000,
+            0x0003_7000,
+            MemoryKind::ExecutableAndModules,
+        ), // 0xfef7000..0xff2e000
+        r(
+            0x0000_0000_0FF2_E000,
+            0x0001_4000,
+            MemoryKind::BootloaderReclaimable,
+        ), // 0xff2e000..0xff42000
+        r(0x0000_0000_0FF4_2000, 0x0001_B000, MemoryKind::Usable), // 0xff42000..0xff5d000
+        r(
+            0x0000_0000_0FF5_D000,
+            0x0008_2000,
+            MemoryKind::BootloaderReclaimable,
+        ), // 0xff5d000..0xffdf000
+        r(0x0000_0000_0FFD_F000, 0x0002_1000, MemoryKind::Reserved), // 0xffdf000..0x10000000
+    ];
+    let mut out = RegionBuf::new();
+    normalize(&input, &mut out).unwrap();
+    let usable_regions: Vec<MemoryRegion> = out
+        .as_slice()
+        .iter()
+        .copied()
+        .filter(|e| e.kind == MemoryKind::Usable)
+        .collect();
+    assert_eq!(
+        usable_regions,
+        vec![
+            usable(0x0010_0000, 0x0FDF_0000), // 0x100000..0xfef0000
+            usable(0x0FF4_2000, 0x0001_B000), // 0xff42000..0xff5d000
+        ]
+    );
+}
+
 #[test]
 fn mixed_realistic_map() {
     // Mimics the shape from M1 QEMU log (simplified).
