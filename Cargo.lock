@@ -3,5 +3,16 @@
 version = 4
 
 [[package]]
+name = "nucleo-host-tests"
+version = "0.1.0"
+dependencies = [
+ "nucleo-mm",
+]
+
+[[package]]
 name = "nucleo-kernel"
+version = "0.1.0"
+
+[[package]]
+name = "nucleo-mm"
 version = "0.1.0"
