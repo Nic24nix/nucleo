@@ -10,3 +10,4 @@
 
 pub mod buddy;
 pub mod memmap;
+pub mod paging;
