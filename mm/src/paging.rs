@@ -9,7 +9,8 @@
 //! Base assumptions (documented, not modified here):
 //! - 4-level paging, 48-bit canonical addresses, 4 KiB pages.
 //! - 2 MiB large pages are optional and only used when both virtual and
-//!   physical addresses are 2 MiB aligned.
+//!   physical addresses are 2 MiB aligned. 1 GiB pages are deliberately not
+//!   used in M3.
 //! - `IA32_PAT` is read-only from this module's point of view: we select an
 //!   already-programmed slot. There is no distinct PAT encoding for UC-; it
 //!   uses the same `0x00` value as UC and is accepted as such.
@@ -214,6 +215,10 @@ pub fn pat_bits_for(pat_msr: u64, wanted: PatMemoryType) -> Option<PatBits> {
 pub enum MapError {
     /// An address calculation overflowed.
     Overflow,
+    /// A zero-length range was requested.
+    EmptyRange,
+    /// A virtual address was outside the two canonical 48-bit halves.
+    NonCanonical,
     /// Virtual or physical address was not sufficiently aligned.
     Unaligned,
     /// A physical address exceeded the 52-bit architectural limit.
@@ -361,6 +366,11 @@ impl PhysRange {
     }
 }
 
+/// Whether `va` is in one of the two canonical 48-bit halves.
+pub const fn is_canonical(va: u64) -> bool {
+    va <= 0x0000_7fff_ffff_ffff || va >= CANONICAL_UPPER_BASE
+}
+
 /// `PML4` index for `va`.
 pub const fn pml4_index(va: u64) -> usize {
     ((va >> 39) & 0x1ff) as usize
@@ -495,6 +505,9 @@ pub fn map_page<A: TableAccess, S: OpSink>(
     sink: &mut S,
     ops: &mut OpBuf,
 ) -> Result<(), MapError> {
+    if !is_canonical(mapping.va) {
+        return Err(MapError::NonCanonical);
+    }
     let huge = mapping.leaf == Leaf::Page2M;
     let align = if huge { LARGE_PAGE_SIZE } else { PAGE_SIZE };
     if mapping.va & (align - 1) != 0 || mapping.pa & (align - 1) != 0 {
@@ -560,17 +573,29 @@ pub fn map_range<A: TableAccess, S: OpSink>(
     access: &mut A,
     sink: &mut S,
 ) -> Result<usize, MapError> {
+    if request.len == 0 {
+        return Err(MapError::EmptyRange);
+    }
+    if !is_canonical(request.va) {
+        return Err(MapError::NonCanonical);
+    }
     if request.va & (PAGE_SIZE - 1) != 0 || request.pa & (PAGE_SIZE - 1) != 0 {
         return Err(MapError::Unaligned);
     }
-    request
+    let va_end = request
         .va
         .checked_add(request.len)
         .ok_or(MapError::Overflow)?;
-    request
+    let pa_end = request
         .pa
         .checked_add(request.len)
         .ok_or(MapError::Overflow)?;
+    if pa_end > MAX_PHYS {
+        return Err(MapError::Overflow);
+    }
+    if request.va < CANONICAL_UPPER_BASE && va_end > CANONICAL_UPPER_BASE {
+        return Err(MapError::NonCanonical);
+    }
 
     let mut ops = OpBuf::new();
     let mut offset = 0u64;
