@@ -5,8 +5,9 @@ use std::rc::Rc;
 
 use nucleo_mm::paging::{
     entry_bits, find_mmio_window, map_page, map_range, pat_bits_for, pd_index, pdpt_index,
-    pml4_index, pt_index, Leaf, MapRequest, OpBuf, OpSink, PageFlags, PageMapping, PageSizePolicy,
-    PatBits, PatMemoryType, PhysRange, TableAccess, ENTRIES_PER_TABLE, LARGE_PAGE_SIZE, PAGE_SIZE,
+    pml4_index, pt_index, Leaf, MapError, MapRequest, OpBuf, OpSink, PageFlags, PageMapping,
+    PageSizePolicy, PatBits, PatMemoryType, PhysRange, TableAccess, ENTRIES_PER_TABLE,
+    KERNEL_IMAGE_VIRT_BASE, LARGE_PAGE_SIZE, PAGE_SIZE,
 };
 
 const ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
@@ -15,6 +16,7 @@ const ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
 struct Inner {
     frames: Vec<Vec<u64>>,
     next: u64,
+    applied_ops: u64,
 }
 
 #[derive(Clone, Default)]
@@ -40,6 +42,10 @@ impl Harness {
 
     fn next_frame(&self) -> u64 {
         self.inner.borrow().next
+    }
+
+    fn applied_ops(&self) -> u64 {
+        self.inner.borrow().applied_ops
     }
 
     fn entry(&self, table: u64, index: usize) -> u64 {
@@ -69,6 +75,7 @@ impl OpSink for Sink {
     fn apply(&mut self, ops: &[nucleo_mm::paging::MapOp]) {
         use nucleo_mm::paging::MapOp;
         let mut inner = self.0.inner.borrow_mut();
+        inner.applied_ops += ops.len() as u64;
         for op in ops {
             match *op {
                 MapOp::ZeroTable { phys } => inner.frames[(phys / PAGE_SIZE) as usize].fill(0),
@@ -290,8 +297,240 @@ fn mmio_window_skips_ranges_that_reach_the_hhdm_mapping() {
         Some(0xffff_a080_0000_0000)
     );
 
+    assert_eq!(find_mmio_window(hhdm, &[], KERNEL_IMAGE_VIRT_BASE), None);
+}
+
+#[test]
+fn noncanonical_virtual_addresses_are_rejected() {
+    let harness = Harness::new();
+    let root = harness.root();
+    let (mut access, mut sink) = harness.handles();
+    let mut ops = OpBuf::new();
+    let flags = PageFlags::default();
+
+    for va in [0x0000_8000_0000_0000, 0xffff_7fff_ffff_ffff] {
+        assert_eq!(
+            map_page(
+                PageMapping {
+                    root_phys: root,
+                    va,
+                    pa: 0x20_0000,
+                    flags,
+                    leaf: Leaf::Page4K,
+                },
+                &mut access,
+                &mut sink,
+                &mut ops,
+            ),
+            Err(MapError::NonCanonical),
+            "map_page accepted non-canonical {va:#018x}"
+        );
+        assert_eq!(
+            map_range(
+                MapRequest {
+                    root_phys: root,
+                    va,
+                    pa: 0x20_0000,
+                    len: PAGE_SIZE,
+                    flags,
+                    policy: PageSizePolicy::Always4K,
+                },
+                &mut access,
+                &mut sink,
+            ),
+            Err(MapError::NonCanonical),
+            "map_range accepted non-canonical {va:#018x}"
+        );
+    }
+    assert_eq!(harness.applied_ops(), 0);
+}
+
+#[test]
+fn range_overflow_and_empty_range_produce_no_ops() {
+    let harness = Harness::new();
+    let root = harness.root();
+    let (mut access, mut sink) = harness.handles();
+    let flags = PageFlags::default();
+
+    let va_overflow = map_range(
+        MapRequest {
+            root_phys: root,
+            va: 0xffff_ffff_ffff_f000,
+            pa: 0x20_0000,
+            len: 2 * PAGE_SIZE,
+            flags,
+            policy: PageSizePolicy::Always4K,
+        },
+        &mut access,
+        &mut sink,
+    );
     assert_eq!(
-        find_mmio_window(hhdm, &[], nucleo_mm::paging::KERNEL_IMAGE_VIRT_BASE),
+        va_overflow,
+        Err(MapError::Overflow),
+        "virtual end overflow was accepted"
+    );
+
+    let pa_overflow = map_range(
+        MapRequest {
+            root_phys: root,
+            va: 0xffff_8000_0000_0000,
+            pa: 0x000f_ffff_ffff_f000,
+            len: 2 * PAGE_SIZE,
+            flags,
+            policy: PageSizePolicy::Always4K,
+        },
+        &mut access,
+        &mut sink,
+    );
+    assert_eq!(
+        pa_overflow,
+        Err(MapError::Overflow),
+        "physical end overflow was accepted"
+    );
+
+    let empty = map_range(
+        MapRequest {
+            root_phys: root,
+            va: 0xffff_8000_0000_0000,
+            pa: 0x20_0000,
+            len: 0,
+            flags,
+            policy: PageSizePolicy::Always4K,
+        },
+        &mut access,
+        &mut sink,
+    );
+    assert_eq!(empty, Err(MapError::EmptyRange), "empty range was accepted");
+    assert_eq!(harness.applied_ops(), 0);
+}
+
+#[test]
+fn remap_to_a_different_destination_is_rejected_without_changing_the_entry() {
+    let harness = Harness::new();
+    let root = harness.root();
+    let (mut access, mut sink) = harness.handles();
+    let flags = PageFlags {
+        writable: true,
+        ..PageFlags::default()
+    };
+    let va = 0xffff_ffff_8000_2000;
+    let mut ops = OpBuf::new();
+
+    map_page(
+        PageMapping {
+            root_phys: root,
+            va,
+            pa: 0x20_0000,
+            flags,
+            leaf: Leaf::Page4K,
+        },
+        &mut access,
+        &mut sink,
+        &mut ops,
+    )
+    .expect("initial mapping");
+
+    let pdpt = harness.entry(root, pml4_index(va)) & ADDR_MASK;
+    let pd = harness.entry(pdpt, pdpt_index(va)) & ADDR_MASK;
+    let pt = harness.entry(pd, pd_index(va)) & ADDR_MASK;
+    let before = harness.entry(pt, pt_index(va));
+    let ops_before = harness.applied_ops();
+
+    let conflicting = map_page(
+        PageMapping {
+            root_phys: root,
+            va,
+            pa: 0x30_0000,
+            flags,
+            leaf: Leaf::Page4K,
+        },
+        &mut access,
+        &mut sink,
+        &mut ops,
+    );
+    assert_eq!(
+        conflicting,
+        Err(MapError::Conflict),
+        "conflicting remap was accepted"
+    );
+    assert_eq!(harness.entry(pt, pt_index(va)), before);
+    assert_eq!(harness.applied_ops(), ops_before);
+}
+
+#[test]
+fn pat_selection_skips_wc_slots_and_finds_uc_and_wb() {
+    // UC- has no separate IA32_PAT encoding: both UC and UC- are 0x00 here.
+    let msr = pat_msr([0x06, 0x00, 0x01, 0x05, 0x04, 0x00, 0x00, 0x04]);
+    assert_eq!(
+        pat_bits_for(msr, PatMemoryType::Uncacheable),
+        Some(PatBits::from_slot(1)),
+        "WC in slot 4 and slot 7 must not be selected for MMIO"
+    );
+    assert_eq!(
+        pat_bits_for(msr, PatMemoryType::WriteBack),
+        Some(PatBits::from_slot(0))
+    );
+
+    let wc_without_uc = pat_msr([0x06, 0x04, 0x01, 0x04, 0x06, 0x04, 0x05, 0x04]);
+    assert_eq!(
+        pat_bits_for(wc_without_uc, PatMemoryType::Uncacheable),
         None
     );
+}
+
+#[test]
+fn mmio_window_rejects_hhdm_and_kernel_overlap() {
+    let hhdm = 0xffff_8000_0000_0000;
+    let covering_hhdm = [PhysRange::new(0, KERNEL_IMAGE_VIRT_BASE - hhdm)];
+    assert_eq!(
+        find_mmio_window(hhdm, &covering_hhdm, 0xffff_a000_0000_0000),
+        None,
+        "no PML4 slot is free below the kernel image"
+    );
+
+    assert_eq!(
+        find_mmio_window(hhdm, &[], KERNEL_IMAGE_VIRT_BASE),
+        None,
+        "PML4[511] belongs to the kernel image"
+    );
+
+    let safe = [PhysRange::new(0, 0x100_0000)];
+    let window = find_mmio_window(hhdm, &safe, 0xffff_a000_0000_0000).expect("free window");
+    assert!(window + WINDOW_SIZE_FOR_TEST <= KERNEL_IMAGE_VIRT_BASE);
+    assert!(window >= hhdm + safe[0].len);
+}
+
+const WINDOW_SIZE_FOR_TEST: u64 = 1 << 39;
+
+#[test]
+fn nx_and_physical_address_encoding_are_exact() {
+    let high_phys = 0x000f_ffff_ffff_f000;
+
+    let without_nx = entry_bits(
+        high_phys,
+        PageFlags::default(),
+        nucleo_mm::paging::Level::Pt,
+    )
+    .expect("high physical address");
+    assert_eq!(without_nx & ADDR_MASK, high_phys);
+    assert_eq!(without_nx & (1 << 63), 0);
+
+    let with_nx = entry_bits(
+        high_phys,
+        PageFlags {
+            nx: true,
+            ..PageFlags::default()
+        },
+        nucleo_mm::paging::Level::Pt,
+    )
+    .expect("high physical address with NX");
+    assert_ne!(with_nx & (1 << 63), 0);
+
+    assert!(entry_bits(1 << 52, PageFlags::default(), nucleo_mm::paging::Level::Pt).is_none());
+    assert!(entry_bits(
+        0x0010_0000_0000_1000,
+        PageFlags::default(),
+        nucleo_mm::paging::Level::Pt
+    )
+    .is_none());
 }
