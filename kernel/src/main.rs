@@ -254,11 +254,22 @@ pub fn kernel_main(boot: &arch::BootInfo) -> ! {
     }
 
     // Compute expected managed frames from the final usable regions (what we will add).
+    // Each region is logged so check_m2.sh can recompute the same sum independently
+    // from this list instead of trusting the buddy allocator's own counter.
     let mut expected_managed: usize = 0;
+    let span_end = managed_base_final
+        .saturating_add((span_frames_final as u64).saturating_mul(nucleo_mm::memmap::PAGE_SIZE));
     for r in final_norm.as_slice().iter() {
         if !r.kind.is_usable() {
             continue;
         }
+        // Log the raw final-map region (independent input for check_m2.sh).
+        kinfo!(
+            "PMM: final usable region base={} len={} span_end={}",
+            r.base,
+            r.len,
+            span_end
+        );
         let r_end = r.base.saturating_add(r.len);
         let start = core::cmp::max(r.base, nucleo_mm::memmap::FIRST_MIB);
         let start =
@@ -268,9 +279,6 @@ pub fn kernel_main(boot: &arch::BootInfo) -> ! {
             continue;
         }
         // Only frames that fall within the buddy span are managed.
-        let span_end = managed_base_final.saturating_add(
-            (span_frames_final as u64).saturating_mul(nucleo_mm::memmap::PAGE_SIZE),
-        );
         let s = core::cmp::max(start, managed_base_final);
         let e = core::cmp::min(end, span_end);
         if e > s {
@@ -284,10 +292,20 @@ pub fn kernel_main(boot: &arch::BootInfo) -> ! {
 
     // Metadata storage lives at HHDM(meta_base). It must not overlap managed frames.
     let meta_end = meta_base.saturating_add(meta_len);
-    // SAFETY: `meta_base..meta_end` is a page-aligned physical range carved out of a
-    // usable memory region and marked Reserved in `final_norm`, so the buddy will never
-    // allocate from it. The HHDM maps all physical memory at `boot.hhdm_offset`, so the
-    // resulting pointer is valid, aligned (u64), and points to `meta_words` u64s.
+    // SAFETY:
+    // (a) `meta_base` is a physical address from a usable/normalized boot memmap region;
+    //     `boot.hhdm_offset + meta_base` is in the Limine HHDM, which maps all physical
+    //     memory for the whole kernel lifetime, so the pointer is valid and mapped.
+    // (b) `[meta_base, meta_end)` was explicitly carved out and inserted as
+    //     `MemoryKind::Reserved` in `final_norm` before adding usable regions to the
+    //     buddy, so the PMM/buddy never allocates from this interval.
+    // (c) This is the only reference created to this interval (no prior pointer/slice,
+    //     and no other subsystem receives it); we immediately pass it to the buddy as its
+    //     private metadata storage, so there is no aliasing mutable reference.
+    // (d) `meta_len` is page-aligned and computed as align_up(meta_words*8, PAGE_SIZE),
+    //     and `meta_words` came from `metadata_word_count(normalized)`. The carved region
+    //     was selected with `r_end - start >= meta_bytes (== meta_len)`, therefore the
+    //     reserved interval is large enough for `meta_words` u64s (meta_words*8 bytes).
     let storage: &'static mut [u64] = unsafe {
         let ptr = (boot.hhdm_offset + meta_base) as *mut u64;
         core::slice::from_raw_parts_mut(ptr, meta_words)
@@ -412,12 +430,14 @@ pub fn kernel_main(boot: &arch::BootInfo) -> ! {
         meta_end
     );
     kinfo!(
-        "PMM: managed_base={:#x} span_frames={} managed_frames={} free_frames={} expected_managed={}",
+        "PMM: managed_base={:#x} span_frames={} managed_frames={} free_frames={} expected_managed={} first_mib={} page_size={}",
         managed_base_final,
         span_frames_final,
         managed,
         free,
-        expected_managed
+        expected_managed,
+        nucleo_mm::memmap::FIRST_MIB,
+        nucleo_mm::memmap::PAGE_SIZE
     );
     kinfo!(
         "PMM: selftest ok (alloc0={:#x} alloc0b={:#x} alloc4={:#x} free_before={} free_after={})",
