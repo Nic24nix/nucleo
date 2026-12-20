@@ -18,6 +18,9 @@ pub const PAGE_SIZE: u64 = 4096;
 /// Physical address of the 1 MiB boundary (1024 * 1024).
 pub const FIRST_MIB: u64 = 0x0010_0000;
 
+/// Block size used by the buddy PMM; 8 MiB (order 11).
+pub const MAX_BLOCK_SIZE: u64 = 0x80_0000;
+
 /// Maximum number of normalized regions produced.
 pub const MAX_REGIONS: usize = 128;
 
@@ -126,7 +129,8 @@ impl RegionBuf {
         self.len = 0;
     }
 
-    fn push(&mut self, region: MemoryRegion) -> Result<(), NormalizeError> {
+    /// Pushes a region into the buffer (skips empty regions).
+    pub fn push(&mut self, region: MemoryRegion) -> Result<(), NormalizeError> {
         if region.is_empty() {
             return Ok(());
         }
@@ -360,13 +364,15 @@ fn region_cmp(a: &MemoryRegion, b: &MemoryRegion) -> core::cmp::Ordering {
     (a.kind as u64).cmp(&(b.kind as u64))
 }
 
-const fn align_down(value: u64, align: u64) -> u64 {
-    // Bitmask alignment for power-of-two alignments; no panics.
+/// Bitmask alignment for power-of-two alignments; no panics.
+/// Equivalent to `value & ! (align - 1)` for `align` being a power of two.
+pub const fn align_down(value: u64, align: u64) -> u64 {
     value & !align.wrapping_sub(1)
 }
 
-const fn align_up(value: u64, align: u64) -> Option<u64> {
-    // No panics: uses checked/saturating arithmetic.
+/// No panics: uses checked/saturating arithmetic.
+/// Returns `None` if `value + mask` wraps.
+pub const fn align_up(value: u64, align: u64) -> Option<u64> {
     let mask = align.wrapping_sub(1);
     match value.checked_add(mask) {
         Some(v) => Some(v & !mask),

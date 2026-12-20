@@ -116,32 +116,326 @@ pub fn kernel_main(boot: &arch::BootInfo) -> ! {
     kinfo!("M1 self-test passed: returned cleanly from #BP handler.");
 
     // M2: normalize the bootloader memory map and carve out metadata for the
-    //     buddy PMM.  This must run before the buddy allocator is initialised
-    //     in the next commit, but we do it now so that the kernel has a
-    //     deterministic, page-aligned view of usable RAM.
+    //     buddy PMM.
     // Use a fixed-size array because we are in a `no_std` context without `alloc`.
     const MAX_MAP: usize = nucleo_mm::memmap::MAX_REGIONS;
     let mmap: [nucleo_mm::memmap::MemoryRegion; MAX_MAP] = {
-        let mut arr = [nucleo_mm::memmap::MemoryRegion::new(0, 0, nucleo_mm::memmap::MemoryKind::Reserved); MAX_MAP];
-        let mut idx = 0;
-        for r in boot.memmap().iter().take(MAX_MAP) {
-            arr[idx] = nucleo_mm::memmap::MemoryRegion::new(r.base, r.length, nucleo_mm::memmap::MemoryKind::from_limine(r.kind as u64));
-            idx += 1;
+        let mut arr =
+            [nucleo_mm::memmap::MemoryRegion::new(0, 0, nucleo_mm::memmap::MemoryKind::Reserved);
+                MAX_MAP];
+        for (idx, r) in boot.memmap().iter().take(MAX_MAP).enumerate() {
+            arr[idx] = nucleo_mm::memmap::MemoryRegion::new(
+                r.base,
+                r.length,
+                nucleo_mm::memmap::MemoryKind::from_limine(r.kind as u64),
+            );
         }
         arr
     };
-    let mut out = nucleo_mm::memmap::RegionBuf::new();
-    nucleo_mm::memmap::normalize(&mmap, &mut out).expect("normalize boot memmap");
-    let normalized_len = out.entries.len();
-    // Store the normalized map and the first usable region for buddy metadata.
-    // The buddy allocator (next commit) will use `out.as_slice()` and the first
-    // region as the metadata carve-out location.
-    kdebug!(
-        "PMM: normalized {} regions (first usable at {:#x}",
-        normalized_len,
-        out.as_slice().first().map_or(0, |r| r.base)
+    let mut normalized = nucleo_mm::memmap::RegionBuf::new();
+    if let Err(e) = nucleo_mm::memmap::normalize(&mmap, &mut normalized) {
+        panic!("PMM: failed to normalize boot memory map: {:?}", e);
+    }
+
+    // Compute metadata size from the normalized usable span.
+    let (_managed_base, _span_frames) = nucleo_mm::buddy::managed_span(normalized.as_slice())
+        .unwrap_or_else(|| {
+            panic!("PMM: no usable memory regions after normalization (nothing to manage)")
+        });
+    let meta_words = nucleo_mm::buddy::metadata_word_count(normalized.as_slice());
+    let meta_bytes = nucleo_mm::memmap::align_up(
+        (meta_words as u64).saturating_mul(8),
+        nucleo_mm::memmap::PAGE_SIZE,
+    )
+    .unwrap_or_else(|| panic!("PMM: metadata size overflow when aligning up to page size"));
+
+    // Find a usable region (>= 1 MiB) large enough to hold the metadata.
+    let mut meta_place: Option<(u64, u64)> = None; // (base, len)
+    for r in normalized.as_slice().iter() {
+        if !r.kind.is_usable() {
+            continue;
+        }
+        let r_end = r.base.saturating_add(r.len);
+        let start = core::cmp::max(r.base, nucleo_mm::memmap::FIRST_MIB);
+        let start =
+            nucleo_mm::memmap::align_up(start, nucleo_mm::memmap::PAGE_SIZE).unwrap_or(start);
+        if r_end > start && r_end - start >= meta_bytes {
+            meta_place = Some((start, meta_bytes));
+            break;
+        }
+    }
+    let (meta_base, meta_len) = meta_place.unwrap_or_else(|| {
+        panic!(
+            "PMM: no usable region large enough for buddy metadata ({} bytes)",
+            meta_bytes
+        )
+    });
+
+    // Build a final map where the metadata range is marked Reserved, so it is
+    // never handed to the buddy allocator. Re-normalize to get a clean map.
+    let mut final_buf = nucleo_mm::memmap::RegionBuf::new();
+    // Copy normalized entries, carving the metadata range out of the containing usable region.
+    let mut carved = false;
+    for &r in normalized.as_slice().iter() {
+        if !r.kind.is_usable() {
+            final_buf
+                .push(r)
+                .unwrap_or_else(|e| panic!("PMM: final map push failed: {:?}", e));
+            continue;
+        }
+        let r_end = r.base.saturating_add(r.len);
+        let m_end = meta_base.saturating_add(meta_len);
+        let overlaps = meta_base < r_end && m_end > r.base;
+        if overlaps {
+            // before metadata
+            if meta_base > r.base {
+                final_buf
+                    .push(nucleo_mm::memmap::MemoryRegion::new(
+                        r.base,
+                        meta_base - r.base,
+                        r.kind,
+                    ))
+                    .unwrap_or_else(|e| panic!("PMM: final map push failed: {:?}", e));
+            }
+            // metadata as reserved
+            final_buf
+                .push(nucleo_mm::memmap::MemoryRegion::new(
+                    meta_base,
+                    meta_len,
+                    nucleo_mm::memmap::MemoryKind::Reserved,
+                ))
+                .unwrap_or_else(|e| panic!("PMM: final map push failed: {:?}", e));
+            // after metadata
+            if m_end < r_end {
+                final_buf
+                    .push(nucleo_mm::memmap::MemoryRegion::new(
+                        m_end,
+                        r_end - m_end,
+                        r.kind,
+                    ))
+                    .unwrap_or_else(|e| panic!("PMM: final map push failed: {:?}", e));
+            }
+            carved = true;
+        } else {
+            final_buf
+                .push(r)
+                .unwrap_or_else(|e| panic!("PMM: final map push failed: {:?}", e));
+        }
+    }
+    if !carved {
+        panic!(
+            "PMM: metadata carve-out did not overlap any usable region (meta_base={:#x})",
+            meta_base
+        );
+    }
+    let mut final_norm = nucleo_mm::memmap::RegionBuf::new();
+    if let Err(e) = nucleo_mm::memmap::normalize(final_buf.as_slice(), &mut final_norm) {
+        panic!(
+            "PMM: failed to normalize final memory map after metadata carve-out: {:?}",
+            e
+        );
+    }
+
+    // Recompute span from the final map (should be consistent).
+    let (managed_base_final, span_frames_final) =
+        nucleo_mm::buddy::managed_span(final_norm.as_slice())
+            .unwrap_or_else(|| panic!("PMM: no usable memory regions in final map"));
+    // The buddy base must be MAX_BLOCK_SIZE-aligned so block physical addresses
+    // inherit alignment from frame-index alignment. managed_span() guarantees this.
+    if !managed_base_final.is_multiple_of(nucleo_mm::memmap::MAX_BLOCK_SIZE) {
+        panic!(
+            "PMM: managed base {:#x} is not aligned to MAX_BLOCK_SIZE ({:#x})",
+            managed_base_final,
+            nucleo_mm::memmap::MAX_BLOCK_SIZE
+        );
+    }
+    if span_frames_final == 0 {
+        panic!("PMM: managed span is zero frames");
+    }
+
+    // Compute expected managed frames from the final usable regions (what we will add).
+    let mut expected_managed: usize = 0;
+    for r in final_norm.as_slice().iter() {
+        if !r.kind.is_usable() {
+            continue;
+        }
+        let r_end = r.base.saturating_add(r.len);
+        let start = core::cmp::max(r.base, nucleo_mm::memmap::FIRST_MIB);
+        let start =
+            nucleo_mm::memmap::align_up(start, nucleo_mm::memmap::PAGE_SIZE).unwrap_or(start);
+        let end = nucleo_mm::memmap::align_down(r_end, nucleo_mm::memmap::PAGE_SIZE);
+        if end <= start {
+            continue;
+        }
+        // Only frames that fall within the buddy span are managed.
+        let span_end = managed_base_final.saturating_add(
+            (span_frames_final as u64).saturating_mul(nucleo_mm::memmap::PAGE_SIZE),
+        );
+        let s = core::cmp::max(start, managed_base_final);
+        let e = core::cmp::min(end, span_end);
+        if e > s {
+            expected_managed =
+                expected_managed.saturating_add(((e - s) / nucleo_mm::memmap::PAGE_SIZE) as usize);
+        }
+    }
+    if expected_managed == 0 {
+        panic!("PMM: expected managed frame count is zero after carve-out");
+    }
+
+    // Metadata storage lives at HHDM(meta_base). It must not overlap managed frames.
+    let meta_end = meta_base.saturating_add(meta_len);
+    // SAFETY: `meta_base..meta_end` is a page-aligned physical range carved out of a
+    // usable memory region and marked Reserved in `final_norm`, so the buddy will never
+    // allocate from it. The HHDM maps all physical memory at `boot.hhdm_offset`, so the
+    // resulting pointer is valid, aligned (u64), and points to `meta_words` u64s.
+    let storage: &'static mut [u64] = unsafe {
+        let ptr = (boot.hhdm_offset + meta_base) as *mut u64;
+        core::slice::from_raw_parts_mut(ptr, meta_words)
+    };
+
+    let mut buddy =
+        nucleo_mm::buddy::BuddyAllocator::new(storage, managed_base_final, span_frames_final);
+
+    // Add all usable regions from the final normalized map.
+    for r in final_norm.as_slice().iter() {
+        if r.kind.is_usable() {
+            buddy.add_usable_region(r.base, r.len);
+        }
+    }
+
+    // Validate managed count matches expectation.
+    let managed = buddy.total_managed_frames();
+    let free = buddy.free_frames();
+    if managed != expected_managed {
+        panic!(
+            "PMM: managed frame count mismatch: managed={} expected={}",
+            managed, expected_managed
+        );
+    }
+    if free != managed {
+        panic!(
+            "PMM: free/managed mismatch at init: free={} managed={}",
+            free, managed
+        );
+    }
+
+    // -------- selftest -------------------------------------------------------
+    let initial_free = buddy.free_frames();
+
+    // alloc(0): must return an address >= 1 MiB, 4 KiB-aligned, outside metadata.
+    let a = buddy.alloc(0).expect("PMM selftest: alloc order 0 failed");
+    assert!(
+        a >= nucleo_mm::memmap::FIRST_MIB,
+        "PMM selftest: alloc(0) below 1 MiB: {:#x}",
+        a
+    );
+    assert!(
+        a.is_multiple_of(nucleo_mm::memmap::PAGE_SIZE),
+        "PMM selftest: alloc(0) not 4 KiB-aligned: {:#x}",
+        a
+    );
+    assert!(
+        a < meta_base || a >= meta_end,
+        "PMM selftest: alloc(0) returned address inside metadata [{:#x}, {:#x}): {:#x}",
+        meta_base,
+        meta_end,
+        a
     );
 
+    // Two consecutive alloc(0) must return different addresses.
+    let b = buddy
+        .alloc(0)
+        .expect("PMM selftest: alloc order 0 #2 failed");
+    assert_ne!(
+        a, b,
+        "PMM selftest: two consecutive order-0 allocs returned same address {:#x}",
+        a
+    );
+    assert!(
+        b >= nucleo_mm::memmap::FIRST_MIB,
+        "PMM selftest: alloc(0) #2 below 1 MiB: {:#x}",
+        b
+    );
+    assert!(
+        b.is_multiple_of(nucleo_mm::memmap::PAGE_SIZE),
+        "PMM selftest: alloc(0) #2 not 4 KiB-aligned: {:#x}",
+        b
+    );
+    assert!(
+        b < meta_base || b >= meta_end,
+        "PMM selftest: alloc(0) #2 returned address inside metadata [{:#x}, {:#x}): {:#x}",
+        meta_base,
+        meta_end,
+        b
+    );
+
+    // alloc(4): must be 64 KiB-aligned (physical address).
+    let c = buddy.alloc(4).expect("PMM selftest: alloc order 4 failed");
+    let order4_align: u64 = nucleo_mm::memmap::PAGE_SIZE << 4;
+    assert!(
+        c.is_multiple_of(order4_align),
+        "PMM selftest: alloc(4) not 64 KiB-aligned: addr={:#x} align={:#x} rem={:#x}",
+        c,
+        order4_align,
+        c % order4_align
+    );
+    assert!(
+        c >= nucleo_mm::memmap::FIRST_MIB,
+        "PMM selftest: alloc(4) below 1 MiB: {:#x}",
+        c
+    );
+    assert!(
+        c < meta_base || c >= meta_end,
+        "PMM selftest: alloc(4) returned address inside metadata [{:#x}, {:#x}): {:#x}",
+        meta_base,
+        meta_end,
+        c
+    );
+
+    // Free everything and verify free_frames returns to initial value.
+    buddy.free(a, 0).expect("PMM selftest: free(a, 0) failed");
+    buddy.free(b, 0).expect("PMM selftest: free(b, 0) failed");
+    buddy.free(c, 4).expect("PMM selftest: free(c, 4) failed");
+    let after_free = buddy.free_frames();
+    assert_eq!(
+        after_free, initial_free,
+        "PMM selftest: free_frames after free ({}) != initial ({})",
+        after_free, initial_free
+    );
+
+    // Log the key numbers / relationships (for check_m2.sh).
+    kinfo!(
+        "PMM: metadata {} words / {} bytes @ [{:#x}..{:#x})",
+        meta_words,
+        meta_bytes,
+        meta_base,
+        meta_end
+    );
+    kinfo!(
+        "PMM: managed_base={:#x} span_frames={} managed_frames={} free_frames={} expected_managed={}",
+        managed_base_final,
+        span_frames_final,
+        managed,
+        free,
+        expected_managed
+    );
+    kinfo!(
+        "PMM: selftest ok (alloc0={:#x} alloc0b={:#x} alloc4={:#x} free_before={} free_after={})",
+        a,
+        b,
+        c,
+        initial_free,
+        after_free
+    );
+    // Explicit relation markers for check_m2.sh (no literal numeric expectations in script).
+    if managed == expected_managed && free == managed && after_free == initial_free {
+        kinfo!("PMM: relations ok (managed==expected, free==managed, free_after==free_before)");
+    } else {
+        panic!(
+            "PMM: relations failed managed={} expected={} free={} free_before={} free_after={}",
+            managed, expected_managed, free, initial_free, after_free
+        );
+    }
     kinfo!(
         "M1 complete. Ring buffer contains {} bytes. Halting.",
         log::buffered_len()
