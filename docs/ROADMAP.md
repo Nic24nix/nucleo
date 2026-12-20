@@ -18,16 +18,20 @@ Cada milestone termina obrigatoriamente com:
 - `panic_handler` que imprime pela porta série e entra em halt.
 - **Critério de saída:** QEMU imprime `"Hello kernel"` pela porta série, dump do memory map e offset dinâmico da HHDM, e não faz triple fault (incluindo teste de `#BP` / `int3`).
 
-## M2 — Memória (PMM Buddy, Paging, Heap, PAT)
-- Parser/cópia do memory map (`mm/memmap.rs`).
-- Alocador físico **buddy** desde o início (`mm/pmm.rs`) com testes unitários no host.
-- Paging de 4 níveis com `W^X` estrito (`NX` ligado), novo `PML4` mestre, `AddressSpace` (`arch/x86_64/paging.rs`, `mm/vmm.rs`).
-- Configuração de **`IA32_PAT`** para Write-Combining (WC) no framebuffer.
-- Mapeamento explícito de `ACPI_RECLAIMABLE` / RSDP (físico em Limine Rev. 3).
-- **Reclaim de `BootloaderReclaimable` apenas após** estar na `PML4` e stack próprias e de ter copiado memory map, info do framebuffer e módulos (`initramfs`).
-- Heap do kernel: slab caches + fallback buddy (`mm/heap.rs`) ligado ao `#[global_allocator]`.
-- Ativação de `SMEP`/`SMAP` se suportados.
-- **Critério de saída:** alocar/libertar milhares de frames e objetos `Box`/`Vec` no QEMU; teste de escrita em `.rodata` dispara `#PF` limpo.
+## M2 — Memória (PMM Buddy) — CONCLUÍDO
+- Parser/cópia do memory map (`mm/memmap.rs`) com normalização: regiões `Usable` arredondadas
+  para dentro, outras para fora, e exclusão do primeiro MiB.
+- Alocador físico **buddy** (`mm/buddy.rs`, ordens 0..=11) com testes de propriedade no host.
+- Integração no boot: PML4 herdada do bootloader, buddy inicializado com carve-out de metadados
+  marcado `Reserved` no mapa final; a base do buddy é alinhada para baixo a `MAX_BLOCK_SIZE`.
+- Validação no QEMU: `check_m2.sh` verifica relações (managed/expected/free, antes/depois do
+  selftest) e termina imediatamente ao ver PASS; `alloc(4)` é validado como 64 KiB-aligned.
+- **Critério de saída atingido:** `cargo test -p nucleo-host-tests`, `make clippy`, `make fmt` e
+  `make run-headless` passam; o selftest PMM imprime `PMM: relations ok` e `PASS: M2 smoke test succeeded.`
+- **Limitações conhecidas:** `alloc` faz scan linear; `free` é linear no tamanho do bloco;
+  o PMM ainda não faz reclaim de `BootloaderReclaimable`.
+- **Fora deste fecho do M2 (fase posterior):** paging W^X/NX com PML4 própria, PAT/WC,
+  heap/`#[global_allocator]`, SMEP/SMAP, mapeamento explícito de ACPI/RSDP e o teste de `#PF` em `.rodata`.
 
 ## M3 — Interrupções, Tempo e `PerCpu` inicial
 - Estrutura **`PerCpu`** (1 CPU, BSP) com `GS_BASE`, `current_thread`, `preempt_count` e `tss`.

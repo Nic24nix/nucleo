@@ -18,7 +18,14 @@ Não contradigas estes docs sem avisar o utilizador.
 ## Estado
 - M1 CONCLUÍDO: build/link, clippy/fmt limpos, QEMU BIOS mostra "Hello kernel!",
   memory map/HHDM e int3 (#BP) recuperado sem triple fault.
-- M2 (memória) é o PRÓXIMO trabalho e ainda não foi começado.
+- M2 CONCLUÍDO: memory map normalizado, buddy PMM integrado no boot com carve-out de
+  metadados e selftest no QEMU (`check_m2.sh` termina ao ver PASS).
+- PRÓXIMO: M3 (interrupções, tempo e `PerCpu` inicial).
+
+## Limitações conhecidas do M2
+- `BuddyAllocator::alloc` faz scan linear pelas listas de blocos livres (não é O(log n)).
+- `BuddyAllocator::free` é linear no tamanho do bloco percorrido/coalescência de bitmaps.
+- O PMM ainda não faz reclaim de `BootloaderReclaimable`.
 
 ## M2 — plano aprovado
 1. Normalizar o memory map: regiões Usable arredondadas para dentro, as outras para fora.
@@ -34,6 +41,8 @@ Não contradigas estes docs sem avisar o utilizador.
 - Um commit por sub-passo.
 - Todo o unsafe leva um comentário // SAFETY:.
 - Zero warnings; clippy e fmt limpos.
+- O buddy exige base alinhada a `MAX_BLOCK_SIZE`; alinhar a base para baixo e marcar o
+  excedente como reservado, nunca passar uma base desalinhada.
 - Se tiveres dúvida sobre uma API, registo ou MSR, PERGUNTA. Não inventes.
 
 ## Comandos
