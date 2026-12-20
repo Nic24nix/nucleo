@@ -45,6 +45,17 @@ Não contradigas estes docs sem avisar o utilizador.
   excedente como reservado, nunca passar uma base desalinhada.
 - Se tiveres dúvida sobre uma API, registo ou MSR, PERGUNTA. Não inventes.
 
+## Fluxo de branches
+- `main` é a branch estável; `development` é a branch de trabalho diário.
+- Todo o trabalho novo é feito e commitado em `development`. Nunca commitar diretamente em `main`.
+- Antes de cada commit continuam a valer: `cargo test -p nucleo-host-tests`, `make clippy`,
+  `make fmt`, `make run-headless`.
+- Commits no formato conventional (`feat/fix/test/docs/build(mN): ...`).
+- O merge de `development` para `main` só acontece quando o utilizador pedir explicitamente,
+  e deve ser feito com `git merge --no-ff`, para ficar um commit de merge por marco.
+- Nunca fazer force push, nem em `main`, nem em `development`.
+- Nunca fazer `git push` para `main` sem pedido explícito.
+
 ## Comandos
 Corre sempre build, testes e git dentro do WSL, nunca no Windows:
 wsl -d Ubuntu -e bash -lc "cd ~/nucleo && make clippy"
