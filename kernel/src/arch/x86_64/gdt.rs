@@ -47,6 +47,11 @@ static GDT: SyncCell<GdtTable> = SyncCell(UnsafeCell::new(GdtTable {
     ],
 }));
 
+/// Returns the virtual range occupied by the GDT.
+pub fn range() -> (u64, usize) {
+    (core::ptr::addr_of!(GDT) as u64, size_of::<GdtTable>())
+}
+
 /// Writes the 64-bit TSS descriptor, loads the GDT, reloads segment registers,
 /// and loads the Task Register (`TR`).
 pub fn init(tss_base: u64) {

@@ -13,6 +13,7 @@
 use core::arch::global_asm;
 use core::cell::UnsafeCell;
 use core::ffi::CStr;
+use core::mem::size_of;
 use core::ptr;
 
 use crate::arch::{
@@ -524,6 +525,58 @@ fn parse_boot_info() -> BootInfo<'static> {
         memmap_entries,
         memmap_len,
     }
+}
+
+/// Returns the virtual range of the bootstrap stack currently in use.
+pub fn boot_stack_range() -> (u64, usize) {
+    (core::ptr::addr_of!(BOOT_STACK) as u64, BOOT_STACK_SIZE)
+}
+
+fn note_response<T>(slot: *const *const T, min: &mut u64, max: &mut u64) {
+    // SAFETY: `slot` is the `response` field of a `#[used]` Limine request in
+    // `.limine_requests`; the bootloader wrote it before `_start`, and the
+    // request is never modified afterwards. Volatile read is non-destructive.
+    let ptr = unsafe { ptr::read_volatile(slot) };
+    if ptr.is_null() {
+        return;
+    }
+    let start = ptr as u64;
+    let end = start.saturating_add(size_of::<T>() as u64);
+    *min = (*min).min(start);
+    *max = (*max).max(end);
+}
+
+/// Returns one virtual range covering all non-null Limine response structures.
+///
+/// The range is in the bootloader's HHDM address space; M3 maps it explicitly
+/// in the kernel-owned PML4 because Base Revision 3 does not promise that
+/// response memory survives beyond the boot protocol structures.
+pub fn limine_response_range() -> Option<(u64, u64)> {
+    let mut min = u64::MAX;
+    let mut max = 0u64;
+    // SAFETY: Each request static is live for the kernel lifetime, and taking
+    // the address of its `response` field does not dereference the pointer.
+    // `note_response` performs the volatile read with its own safety argument.
+    unsafe {
+        note_response(&(*PAGING_MODE_REQUEST.0.get()).response, &mut min, &mut max);
+        note_response(&(*STACK_SIZE_REQUEST.0.get()).response, &mut min, &mut max);
+        note_response(&(*HHDM_REQUEST.0.get()).response, &mut min, &mut max);
+        note_response(&(*MEMMAP_REQUEST.0.get()).response, &mut min, &mut max);
+        note_response(
+            &(*EXEC_ADDRESS_REQUEST.0.get()).response,
+            &mut min,
+            &mut max,
+        );
+        note_response(
+            &(*EXEC_CMDLINE_REQUEST.0.get()).response,
+            &mut min,
+            &mut max,
+        );
+        note_response(&(*MODULE_REQUEST.0.get()).response, &mut min, &mut max);
+        note_response(&(*FRAMEBUFFER_REQUEST.0.get()).response, &mut min, &mut max);
+        note_response(&(*RSDP_REQUEST.0.get()).response, &mut min, &mut max);
+    }
+    (max > min).then_some((min, max))
 }
 
 /// Converts a NUL-terminated bootloader C string pointer into `&'static str`.

@@ -6,6 +6,7 @@
 
 use core::cell::UnsafeCell;
 use core::fmt::{self, Write};
+use core::mem::size_of;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -102,6 +103,14 @@ pub fn buffered_len() -> usize {
     let len = unsafe { (*LOG_STATE.buf.get()).len };
     LOG_STATE.lock.store(false, Ordering::Release);
     len
+}
+
+/// Returns the virtual range occupied by the circular log buffer storage.
+pub fn ring_buffer_range() -> (u64, usize) {
+    (
+        core::ptr::addr_of!(LOG_STATE.buf) as u64,
+        size_of::<RingBuffer>(),
+    )
 }
 
 /// Logs a formatted record at `level` to both serial and the circular buffer.

@@ -337,6 +337,10 @@ pub fn kernel_main(boot: &arch::BootInfo) -> ! {
         );
     }
 
+    // M3: build the kernel-owned PML4 while the Limine page tables are still
+    // active, then switch to it before rerunning the M2 selftest.
+    arch::paging::setup_kernel_paging(boot, &mut buddy);
+
     // -------- selftest -------------------------------------------------------
     let initial_free = buddy.free_frames();
 
