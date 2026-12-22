@@ -27,6 +27,11 @@ Não contradigas estes docs sem avisar o utilizador.
 - `BuddyAllocator::free` é linear no tamanho do bloco percorrido/coalescência de bitmaps.
 - O PMM ainda não faz reclaim de `BootloaderReclaimable`.
 
+## Limitações conhecidas do M3
+- O alias HHDM da região `ExecutableAndModules` é mapeado como `RW-NX` (como as restantes regiões HHDM). O mapeamento alto do kernel é W^X (`.text` RO-X, `.rodata` RO-NX, `.data/.bss` RW-NX), mas o alias HHDM físico da mesma memória continua gravável; enfraquece W^X via HHDM. Rever quando houver necessidade de escrever por HHDM (ou mudar para RO-NX).
+- Os ramos de ativação de `EFER.NXE` e `CR0.WP` existem, mas não são exercitados no QEMU atual (`M3: EFER.NXE=already set CR0.WP=already set`).
+- Frames de tabelas de paginação M3 e o frame de prova pós-`CR3` são intencionalmente leaked (sem free).
+
 ## M2 — plano aprovado
 1. Normalizar o memory map: regiões Usable arredondadas para dentro, as outras para fora.
 2. Reclaim de BootloaderReclaimable só depois de mudar para PML4 e stack próprias
