@@ -148,7 +148,7 @@ pub struct Hpet {
     pub base_address: GenericAddress,
     /// HPET number.
     pub hpet_number: u8,
-    /// Minimum tick in femtoseconds (must not be 0).
+    /// Minimum tick in femtoseconds from the ACPI table (may be 0; MMIO period is authoritative).
     pub minimum_tick_fs: u32,
     /// Page protection / OEM attribute.
     pub page_protection: u8,
@@ -440,14 +440,13 @@ pub fn parse_hpet(bytes: &[u8]) -> Result<Hpet, AcpiError> {
     if space_id != 0 {
         return Err(AcpiError::UnsupportedAddressSpace);
     }
-    if base_address == 0 {
+    if base_address == 0 || !base_address.is_multiple_of(8) {
         return Err(AcpiError::InvalidAddress);
     }
     let hpet_number = bytes[52];
+    // ACPI minimum clock tick is informational; the authoritative period lives in
+    // HPET MMIO capabilities and is validated in commit 4.
     let minimum_tick = read_u16(bytes, 53)? as u32;
-    if minimum_tick == 0 {
-        return Err(AcpiError::InvalidField);
-    }
     let page_protection = bytes[55];
     Ok(Hpet {
         hardware_rev: (block_id & 0xff) as u8,

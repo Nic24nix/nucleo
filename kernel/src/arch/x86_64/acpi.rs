@@ -130,7 +130,17 @@ pub fn init(rsdp_phys: u64) -> AcpiInfo {
     let mut final_hpet_phys = hpet_phys;
     if let Some(hp) = hpet_phys {
         match acpi::parse_hpet(map_sdt(hp, Some(b"HPET"))) {
-            Ok(h) => hpet = Some(h),
+            Ok(h) => {
+                kinfo!(
+                    "M3: hpet table phys={:#018x} space_id={} address={:#018x} min_tick_fs={} hpet_number={}",
+                    hp,
+                    h.base_address.space_id,
+                    h.base_address.address,
+                    h.minimum_tick_fs,
+                    h.hpet_number
+                );
+                hpet = Some(h);
+            }
             Err(e) => {
                 kwarn!(
                     "M3: HPET table invalid at {:#018x}: {:?} (fallback later)",

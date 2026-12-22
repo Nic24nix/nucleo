@@ -190,24 +190,30 @@ fn hpet_parses_valid_table() {
 }
 
 #[test]
-fn hpet_rejects_bad_space_or_period() {
+fn hpet_accepts_zero_minimum_tick() {
     let mut b = vec![0u8; 56];
     b[0..4].copy_from_slice(b"HPET");
     b[4..8].copy_from_slice(&56u32.to_le_bytes());
     b[36..40].copy_from_slice(&1u32.to_le_bytes());
-    b[40] = 1;
+    b[40] = 0;
+    b[44..52].copy_from_slice(&0xfed0_0000u64.to_le_bytes());
+    b[52] = 3;
+    b[53..55].copy_from_slice(&0u16.to_le_bytes()); // table min tick may be 0
+    set_checksum(&mut b);
+    let hpet = parse_hpet(&b).unwrap();
+    assert_eq!(hpet.minimum_tick_fs, 0);
+    assert_eq!(hpet.base_address.address, 0xfed0_0000);
+}
+
+#[test]
+fn hpet_rejects_bad_space() {
+    let mut b = vec![0u8; 56];
+    b[0..4].copy_from_slice(b"HPET");
+    b[4..8].copy_from_slice(&56u32.to_le_bytes());
+    b[36..40].copy_from_slice(&1u32.to_le_bytes());
+    b[40] = 1; // non-system-memory space
     b[44..52].copy_from_slice(&0xfed0_0000u64.to_le_bytes());
     b[53..55].copy_from_slice(&100u16.to_le_bytes());
     set_checksum(&mut b);
     assert_eq!(parse_hpet(&b), Err(AcpiError::UnsupportedAddressSpace));
-
-    let mut b2 = vec![0u8; 56];
-    b2[0..4].copy_from_slice(b"HPET");
-    b2[4..8].copy_from_slice(&56u32.to_le_bytes());
-    b2[36..40].copy_from_slice(&1u32.to_le_bytes());
-    b2[40] = 0;
-    b2[44..52].copy_from_slice(&0xfed0_0000u64.to_le_bytes());
-    b2[53..55].copy_from_slice(&0u16.to_le_bytes());
-    set_checksum(&mut b2);
-    assert_eq!(parse_hpet(&b2), Err(AcpiError::InvalidField));
 }
