@@ -4,6 +4,7 @@ use core::arch::asm;
 
 const IA32_EFER: u32 = 0xc000_0080;
 const IA32_PAT: u32 = 0x0000_0277;
+const IA32_GS_BASE: u32 = 0xC000_0101;
 const EFER_NXE: u64 = 1 << 11;
 const CR0_WP: u64 = 1 << 16;
 
@@ -13,6 +14,16 @@ pub fn disable_irqs() {
     // SAFETY: Clearing IF only masks interrupts on the current CPU core.
     unsafe {
         asm!("cli", options(nomem, nostack));
+    }
+}
+
+/// Enables maskable hardware interrupts (`sti`).
+#[inline]
+pub fn enable_irqs() {
+    // SAFETY: Caller ensures IDT/handlers and interrupt-controller state are
+    // initialized before enabling IRQ delivery on the current CPU.
+    unsafe {
+        asm!("sti", options(nomem, nostack));
     }
 }
 
@@ -57,12 +68,12 @@ fn read_cr0() -> u64 {
     value
 }
 
-fn read_msr(msr: u32) -> u64 {
+/// Reads an MSR.
+pub fn rdmsr(msr: u32) -> u64 {
     let lo: u32;
     let hi: u32;
-    // SAFETY: `rdmsr` is privileged, but this kernel executes in ring 0 and
-    // only fixed architectural MSRs are passed by the M3 callers. Reading an
-    // MSR has no memory side effects.
+    // SAFETY: RDMSR is privileged; kernel runs in ring 0. Caller passes an
+    // architectural MSR address.
     unsafe {
         asm!(
             "rdmsr",
@@ -73,6 +84,27 @@ fn read_msr(msr: u32) -> u64 {
         );
     }
     ((hi as u64) << 32) | (lo as u64)
+}
+
+/// Writes an MSR.
+pub fn wrmsr(msr: u32, value: u64) {
+    let lo = value as u32;
+    let hi = (value >> 32) as u32;
+    // SAFETY: WRMSR is privileged; kernel runs in ring 0. Caller controls the
+    // MSR and value being written.
+    unsafe {
+        asm!(
+            "wrmsr",
+            in("ecx") msr,
+            in("eax") lo,
+            in("edx") hi,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+}
+
+fn read_msr(msr: u32) -> u64 {
+    rdmsr(msr)
 }
 
 /// Reports whether the CPU advertises the NX bit in extended CPUID leaf 1.
@@ -87,6 +119,16 @@ pub fn supports_nx() -> bool {
 /// Reads `IA32_PAT` without modifying it.
 pub fn read_pat() -> u64 {
     read_msr(IA32_PAT)
+}
+
+/// Writes `IA32_GS_BASE`.
+pub fn write_gs_base(value: u64) {
+    wrmsr(IA32_GS_BASE, value);
+}
+
+/// Reads `IA32_GS_BASE`.
+pub fn read_gs_base() -> u64 {
+    rdmsr(IA32_GS_BASE)
 }
 
 /// Enables `EFER.NXE` when needed.

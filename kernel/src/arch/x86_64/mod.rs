@@ -1,11 +1,15 @@
-//! `x86_64` architecture implementation (M1 subset).
+//! `x86_64` architecture implementation (M1/M2/M3 subset).
 
 pub mod acpi;
 pub mod boot;
 pub mod cpu;
 pub mod gdt;
 pub mod idt;
+pub mod ioapic;
+pub mod lapic;
 pub mod paging;
+pub mod percpu;
+pub mod pic;
 pub mod port;
 pub mod serial;
 pub mod tss;

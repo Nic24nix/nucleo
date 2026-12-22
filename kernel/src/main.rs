@@ -344,7 +344,68 @@ pub fn kernel_main(boot: &arch::BootInfo) -> ! {
     let rsdp_phys = boot
         .rsdp_phys
         .unwrap_or_else(|| panic!("M3: ACPI RSDP not provided by bootloader"));
-    arch::acpi::init(rsdp_phys);
+    let acpi_info = arch::acpi::init(rsdp_phys);
+
+    // M3 commit 3: PIC off, LAPIC/IOAPIC init, BSP PerCpu, self-IPI proof.
+    // All MMIO mappings and buddy access happen with IF=0 (no STI yet).
+    let pic_masked = arch::pic::mask_and_disable();
+    kinfo!("M3: pic masked={}", if pic_masked { "yes" } else { "no" });
+    if !pic_masked {
+        panic!("M3: PIC mask readback failed");
+    }
+
+    let mut lapic = arch::lapic::Lapic::init(acpi_info.madt.local_apic_address);
+    kinfo!(
+        "M3: lapic base matches madt ({:#018x})",
+        acpi_info.madt.local_apic_address
+    );
+
+    let ioapic_phys = acpi_info
+        .madt
+        .io_apics
+        .iter()
+        .flatten()
+        .next()
+        .map(|a| a.address as u64)
+        .unwrap_or_else(|| panic!("M3: no IOAPIC in MADT"));
+    let mut ioapic = arch::ioapic::IoApic::init(ioapic_phys);
+    let (ioapic_entries, ioapic_masked) = ioapic.mask_all_and_count();
+    let spurious = arch::idt::spurious_count();
+    kinfo!(
+        "M3: ioapic entries={} masked={} spurious={}",
+        ioapic_entries,
+        ioapic_masked,
+        spurious
+    );
+    if ioapic_masked != ioapic_entries {
+        panic!("M3: IOAPIC not fully masked");
+    }
+
+    let _percpu = arch::percpu::init_bsp(lapic.id);
+
+    // Self-IPI proof: enable interrupts only during this test window.
+    let before = arch::idt::self_ipi_count();
+    lapic.send_self_ipi(arch::idt::TEST_SELF_IPI_VECTOR);
+    arch::cpu::enable_irqs();
+    // Give the IPI a moment to be delivered.
+    for _ in 0..1_000_000 {
+        if arch::idt::self_ipi_count() > before {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    arch::cpu::disable_irqs();
+    let after = arch::idt::self_ipi_count();
+    if after != before + 1 {
+        panic!(
+            "M3: self-IPI not delivered (before={} after={})",
+            before, after
+        );
+    }
+    kinfo!(
+        "M3: self-ipi vector={:#04x} delivered=1",
+        arch::idt::TEST_SELF_IPI_VECTOR
+    );
 
     // -------- selftest -------------------------------------------------------
     let (initial_free, a, b, c, after_free) = arch::paging::with_buddy(|buddy| {
