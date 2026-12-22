@@ -7,7 +7,7 @@
 mod x86_64;
 
 #[cfg(target_arch = "x86_64")]
-pub use self::x86_64::{cpu, init_early, paging, serial, ARCH_NAME};
+pub use self::x86_64::{acpi, cpu, init_early, paging, serial, ARCH_NAME};
 
 #[cfg(not(target_arch = "x86_64"))]
 compile_error!("Unsupported target architecture (only x86_64 is currently implemented).");

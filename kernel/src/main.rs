@@ -339,86 +339,94 @@ pub fn kernel_main(boot: &arch::BootInfo) -> ! {
 
     // M3: build the kernel-owned PML4 while the Limine page tables are still
     // active, then switch to it before rerunning the M2 selftest.
-    arch::paging::setup_kernel_paging(boot, &mut buddy);
+    arch::paging::setup_kernel_paging(boot, buddy);
+
+    let rsdp_phys = boot
+        .rsdp_phys
+        .unwrap_or_else(|| panic!("M3: ACPI RSDP not provided by bootloader"));
+    arch::acpi::init(rsdp_phys);
 
     // -------- selftest -------------------------------------------------------
-    let initial_free = buddy.free_frames();
+    let (initial_free, a, b, c, after_free) = arch::paging::with_buddy(|buddy| {
+        let initial_free = buddy.free_frames();
 
-    // alloc(0): must return an address >= 1 MiB, 4 KiB-aligned, outside metadata.
-    let a = buddy.alloc(0).expect("PMM selftest: alloc order 0 failed");
-    assert!(
-        a >= nucleo_mm::memmap::FIRST_MIB,
-        "PMM selftest: alloc(0) below 1 MiB: {:#x}",
-        a
-    );
-    assert!(
-        a.is_multiple_of(nucleo_mm::memmap::PAGE_SIZE),
-        "PMM selftest: alloc(0) not 4 KiB-aligned: {:#x}",
-        a
-    );
-    assert!(
-        a < meta_base || a >= meta_end,
-        "PMM selftest: alloc(0) returned address inside metadata [{:#x}, {:#x}): {:#x}",
-        meta_base,
-        meta_end,
-        a
-    );
+        // alloc(0): must return an address >= 1 MiB, 4 KiB-aligned, outside metadata.
+        let a = buddy.alloc(0).expect("PMM selftest: alloc order 0 failed");
+        assert!(
+            a >= nucleo_mm::memmap::FIRST_MIB,
+            "PMM selftest: alloc(0) below 1 MiB: {:#x}",
+            a
+        );
+        assert!(
+            a.is_multiple_of(nucleo_mm::memmap::PAGE_SIZE),
+            "PMM selftest: alloc(0) not 4 KiB-aligned: {:#x}",
+            a
+        );
+        assert!(
+            a < meta_base || a >= meta_end,
+            "PMM selftest: alloc(0) returned address inside metadata [{:#x}, {:#x}): {:#x}",
+            meta_base,
+            meta_end,
+            a
+        );
 
-    // Two consecutive alloc(0) must return different addresses.
-    let b = buddy
-        .alloc(0)
-        .expect("PMM selftest: alloc order 0 #2 failed");
-    assert_ne!(
-        a, b,
-        "PMM selftest: two consecutive order-0 allocs returned same address {:#x}",
-        a
-    );
-    assert!(
-        b >= nucleo_mm::memmap::FIRST_MIB,
-        "PMM selftest: alloc(0) #2 below 1 MiB: {:#x}",
-        b
-    );
-    assert!(
-        b.is_multiple_of(nucleo_mm::memmap::PAGE_SIZE),
-        "PMM selftest: alloc(0) #2 not 4 KiB-aligned: {:#x}",
-        b
-    );
-    assert!(
-        b < meta_base || b >= meta_end,
-        "PMM selftest: alloc(0) #2 returned address inside metadata [{:#x}, {:#x}): {:#x}",
-        meta_base,
-        meta_end,
-        b
-    );
+        // Two consecutive alloc(0) must return different addresses.
+        let b = buddy
+            .alloc(0)
+            .expect("PMM selftest: alloc order 0 #2 failed");
+        assert_ne!(
+            a, b,
+            "PMM selftest: two consecutive order-0 allocs returned same address {:#x}",
+            a
+        );
+        assert!(
+            b >= nucleo_mm::memmap::FIRST_MIB,
+            "PMM selftest: alloc(0) #2 below 1 MiB: {:#x}",
+            b
+        );
+        assert!(
+            b.is_multiple_of(nucleo_mm::memmap::PAGE_SIZE),
+            "PMM selftest: alloc(0) #2 not 4 KiB-aligned: {:#x}",
+            b
+        );
+        assert!(
+            b < meta_base || b >= meta_end,
+            "PMM selftest: alloc(0) #2 returned address inside metadata [{:#x}, {:#x}): {:#x}",
+            meta_base,
+            meta_end,
+            b
+        );
 
-    // alloc(4): must be 64 KiB-aligned (physical address).
-    let c = buddy.alloc(4).expect("PMM selftest: alloc order 4 failed");
-    let order4_align: u64 = nucleo_mm::memmap::PAGE_SIZE << 4;
-    assert!(
-        c.is_multiple_of(order4_align),
-        "PMM selftest: alloc(4) not 64 KiB-aligned: addr={:#x} align={:#x} rem={:#x}",
-        c,
-        order4_align,
-        c % order4_align
-    );
-    assert!(
-        c >= nucleo_mm::memmap::FIRST_MIB,
-        "PMM selftest: alloc(4) below 1 MiB: {:#x}",
-        c
-    );
-    assert!(
-        c < meta_base || c >= meta_end,
-        "PMM selftest: alloc(4) returned address inside metadata [{:#x}, {:#x}): {:#x}",
-        meta_base,
-        meta_end,
-        c
-    );
+        // alloc(4): must be 64 KiB-aligned (physical address).
+        let c = buddy.alloc(4).expect("PMM selftest: alloc order 4 failed");
+        let order4_align: u64 = nucleo_mm::memmap::PAGE_SIZE << 4;
+        assert!(
+            c.is_multiple_of(order4_align),
+            "PMM selftest: alloc(4) not 64 KiB-aligned: addr={:#x} align={:#x} rem={:#x}",
+            c,
+            order4_align,
+            c % order4_align
+        );
+        assert!(
+            c >= nucleo_mm::memmap::FIRST_MIB,
+            "PMM selftest: alloc(4) below 1 MiB: {:#x}",
+            c
+        );
+        assert!(
+            c < meta_base || c >= meta_end,
+            "PMM selftest: alloc(4) returned address inside metadata [{:#x}, {:#x}): {:#x}",
+            meta_base,
+            meta_end,
+            c
+        );
 
-    // Free everything and verify free_frames returns to initial value.
-    buddy.free(a, 0).expect("PMM selftest: free(a, 0) failed");
-    buddy.free(b, 0).expect("PMM selftest: free(b, 0) failed");
-    buddy.free(c, 4).expect("PMM selftest: free(c, 4) failed");
-    let after_free = buddy.free_frames();
+        // Free everything and verify free_frames returns to initial value.
+        buddy.free(a, 0).expect("PMM selftest: free(a, 0) failed");
+        buddy.free(b, 0).expect("PMM selftest: free(b, 0) failed");
+        buddy.free(c, 4).expect("PMM selftest: free(c, 4) failed");
+        let after_free = buddy.free_frames();
+        (initial_free, a, b, c, after_free)
+    });
     assert_eq!(
         after_free, initial_free,
         "PMM selftest: free_frames after free ({}) != initial ({})",

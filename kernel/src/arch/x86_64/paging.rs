@@ -28,12 +28,32 @@ struct PageTable([u64; PML4_ENTRIES]);
 
 struct SyncCell<T>(UnsafeCell<T>);
 
-// SAFETY: The PML4 is owned by the single BSP during M3 initialization. No
-// other CPU exists yet, and all writes happen before `CR3` is loaded.
+// SAFETY: Accessed only on the single BSP during early boot / single-CPU M3.
+// No APs are started and interrupts remain masked around critical uses.
 unsafe impl<T> Sync for SyncCell<T> {}
 
 #[link_section = ".bss"]
 static PML4: SyncCell<PageTable> = SyncCell(UnsafeCell::new(PageTable([0; PML4_ENTRIES])));
+
+struct PagingState {
+    hhdm_offset: u64,
+    root_phys: u64,
+    uc: PatBits,
+    mmio_next: u64,
+    buddy: Option<BuddyAllocator<'static>>,
+}
+
+static STATE: SyncCell<PagingState> = SyncCell(UnsafeCell::new(PagingState {
+    hhdm_offset: 0,
+    root_phys: 0,
+    uc: PatBits {
+        write_through: false,
+        cache_disable: false,
+        pat: false,
+    },
+    mmio_next: 0,
+    buddy: None,
+}));
 
 extern "C" {
     static __kernel_start: u8;
@@ -416,8 +436,107 @@ fn proof_of_life(boot: &BootInfo<'_>, buddy: &mut BuddyAllocator<'_>) {
     );
 }
 
+fn mmio_window_start(boot: &BootInfo<'_>) -> u64 {
+    let mut ranges = [nucleo_mm::paging::PhysRange::new(0, 0); MAX_PLAN];
+    let mut len = 0usize;
+    for region in boot.memmap() {
+        let mapped = matches!(
+            region.kind,
+            MemRegionKind::Usable
+                | MemRegionKind::BootloaderReclaimable
+                | MemRegionKind::ExecutableAndModules
+        );
+        if !mapped {
+            continue;
+        }
+        let start = align_down(region.base, PAGE_SIZE);
+        let end = region
+            .base
+            .checked_add(region.length)
+            .and_then(|end| align_up(end, PAGE_SIZE))
+            .unwrap_or_else(|| panic!("M3: MMIO window range overflow"));
+        assert!(len < MAX_PLAN, "M3: MMIO HHDM range list overflow");
+        ranges[len] = nucleo_mm::paging::PhysRange::new(start, end - start);
+        len += 1;
+    }
+    nucleo_mm::paging::find_mmio_window(
+        boot.hhdm_offset,
+        &ranges[..len],
+        nucleo_mm::paging::CANONICAL_UPPER_BASE,
+    )
+    .unwrap_or_else(|| panic!("M3: no free MMIO virtual window"))
+}
+
+/// Maps one MMIO physical range into the kernel MMIO window as UC, 4 KiB, NX.
+///
+/// The range is page-rounded outward. Returns a virtual pointer to `phys`.
+/// Panics on overlap, PAT/configuration errors, or mapping failures.
+pub fn map_mmio(phys: u64, len: usize) -> *mut u8 {
+    assert!(len > 0, "M3: MMIO map length is zero");
+    let start = align_down(phys, PAGE_SIZE);
+    let end = phys
+        .checked_add(len as u64)
+        .and_then(|v| align_up(v, PAGE_SIZE))
+        .unwrap_or_else(|| panic!("M3: MMIO range overflow for {phys:#018x}"));
+
+    // SAFETY: Single BSP, no APs, interrupts are not racing this global state.
+    let state = unsafe { &mut *STATE.0.get() };
+    let buddy = state
+        .buddy
+        .as_mut()
+        .unwrap_or_else(|| panic!("M3: MMIO map before paging state init"));
+    let va = state.mmio_next;
+    let next = va
+        .checked_add(end - start)
+        .unwrap_or_else(|| panic!("M3: MMIO VA overflow"));
+    assert!(
+        next <= nucleo_mm::paging::KERNEL_IMAGE_VIRT_BASE,
+        "M3: MMIO VA window exhausted"
+    );
+
+    let mut access = TableCtx {
+        hhdm: state.hhdm_offset,
+        buddy,
+        tables: 0,
+    };
+    let mut sink = HhdmSink {
+        hhdm: state.hhdm_offset,
+    };
+    map_range(
+        MapRequest {
+            root_phys: state.root_phys,
+            va,
+            pa: start,
+            len: end - start,
+            flags: PageFlags {
+                writable: true,
+                user: false,
+                write_through: state.uc.write_through,
+                cache_disable: state.uc.cache_disable,
+                pat: state.uc.pat,
+                nx: true,
+                huge: false,
+            },
+            policy: PageSizePolicy::Always4K,
+        },
+        &mut access,
+        &mut sink,
+    )
+    .unwrap_or_else(|err| panic!("M3: MMIO map failed for {phys:#018x}+{len:#x}: {err:?}"));
+
+    // SAFETY: `invlpg` invalidates one TLB entry for this CPU; the page was
+    // just installed in the active kernel PML4 and no AP can hold a stale entry.
+    unsafe {
+        core::arch::asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags));
+    }
+    state.mmio_next = next;
+    (va + (phys - start)) as *mut u8
+}
+
 /// Builds the kernel-owned page tables and switches to them.
-pub fn setup_kernel_paging(boot: &BootInfo<'_>, buddy: &mut BuddyAllocator<'_>) {
+///
+/// Stores the buddy allocator and MMIO mapping state globally (single-CPU).
+pub fn setup_kernel_paging(boot: &BootInfo<'_>, mut buddy: BuddyAllocator<'static>) {
     let pat = cpu::read_pat();
     let uc = pat_bits_for(pat, PatMemoryType::Uncacheable)
         .unwrap_or_else(|| panic!("M3: IA32_PAT has no UC/UC- slot: {pat:#018x}"));
@@ -473,7 +592,7 @@ pub fn setup_kernel_paging(boot: &BootInfo<'_>, buddy: &mut BuddyAllocator<'_>) 
     let free_before = buddy.free_frames();
     let mut access = TableCtx {
         hhdm: boot.hhdm_offset,
-        buddy,
+        buddy: &mut buddy,
         tables: 0,
     };
     let mut sink = HhdmSink {
@@ -505,7 +624,6 @@ pub fn setup_kernel_paging(boot: &BootInfo<'_>, buddy: &mut BuddyAllocator<'_>) 
 
     let tables = access.tables;
     let free_after = access.buddy.free_frames();
-    let buddy = access.buddy;
     if free_after + tables != free_before {
         panic!(
             "M3: map frame accounting failed: before={} after={} tables={}",
@@ -525,5 +643,30 @@ pub fn setup_kernel_paging(boot: &BootInfo<'_>, buddy: &mut BuddyAllocator<'_>) 
     cpu::write_cr3(root);
     kinfo!("M3: CR3 switched; bootloader page tables no longer active");
 
-    proof_of_life(boot, buddy);
+    proof_of_life(boot, &mut buddy);
+
+    let mmio_next = mmio_window_start(boot);
+    // SAFETY: Single BSP, no APs, and this is the only initialization of the
+    // paging state. The buddy allocator is moved into global storage so MMIO
+    // mapping can allocate page-table frames after boot.
+    unsafe {
+        let state = &mut *STATE.0.get();
+        state.hhdm_offset = boot.hhdm_offset;
+        state.root_phys = root;
+        state.uc = uc;
+        state.mmio_next = mmio_next;
+        state.buddy = Some(buddy);
+    }
+    kinfo!("M3: MMIO window start={:#018x}", mmio_next);
+}
+
+/// Runs `f` with mutable access to the global buddy allocator.
+pub fn with_buddy<R>(f: impl FnOnce(&mut BuddyAllocator<'static>) -> R) -> R {
+    // SAFETY: Single BSP, no APs, no concurrent MMIO mapping in M3.
+    let state = unsafe { &mut *STATE.0.get() };
+    let buddy = state
+        .buddy
+        .as_mut()
+        .unwrap_or_else(|| panic!("M3: buddy not initialized"));
+    f(buddy)
 }

@@ -1,5 +1,6 @@
 //! `x86_64` architecture implementation (M1 subset).
 
+pub mod acpi;
 pub mod boot;
 pub mod cpu;
 pub mod gdt;
