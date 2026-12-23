@@ -43,6 +43,11 @@ impl AccumulatingHolder {
     }
 }
 
+/// Calibrated TSC frequency in Hz (available after `init`).
+pub fn tsc_hz() -> u64 {
+    TSC_HZ.load(Ordering::Relaxed)
+}
+
 /// Returns nanoseconds since clock initialization, or 0 if uninitialized.
 pub fn monotonic_ns() -> u64 {
     match CLOCK_SOURCE.load(Ordering::Relaxed) {
@@ -75,7 +80,6 @@ pub fn init(hpet_phys: Option<u64>) {
         calibrate_tsc_with_pit()
     };
 
-    kinfo!("M3: tsc hz={}", tsc_hz);
     TSC_HZ.store(tsc_hz.max(1), Ordering::Release);
     TSC_BASE.store(cpu::rdtsc(), Ordering::Release);
 

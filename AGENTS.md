@@ -31,6 +31,10 @@ Não contradigas estes docs sem avisar o utilizador.
 - O alias HHDM da região `ExecutableAndModules` é mapeado como `RW-NX` (como as restantes regiões HHDM). O mapeamento alto do kernel é W^X (`.text` RO-X, `.rodata` RO-NX, `.data/.bss` RW-NX), mas o alias HHDM físico da mesma memória continua gravável; enfraquece W^X via HHDM. Rever quando houver necessidade de escrever por HHDM (ou mudar para RO-NX).
 - Os ramos de ativação de `EFER.NXE` e `CR0.WP` existem, mas não são exercitados no QEMU atual (`M3: EFER.NXE=already set CR0.WP=already set`).
 - Frames de tabelas de paginação M3 e o frame de prova pós-`CR3` são intencionalmente leaked (sem free).
+- O handler do tick periódico do LAPIC (vetor `0x30`, 10 ms) é mínimo de propósito: apenas
+  incrementa um contador atómico, guarda `rdtsc` na última posição de um pequeno array atómico
+  (`[first, last]`) e envia EOI. Não chama `monotonic_ns`, não faz log e não usa o buddy.
+  Ainda não há scheduler nem preempção: o kernel espera com `hlt` e depois fica em `sti;hlt`.
 
 ## M2 — plano aprovado
 1. Normalizar o memory map: regiões Usable arredondadas para dentro, as outras para fora.

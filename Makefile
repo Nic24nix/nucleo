@@ -52,6 +52,7 @@ run: iso
 run-headless: iso
 	bash ./tests/qemu/check_m1.sh $(ISO_PATH)
 	bash ./tests/qemu/check_m2.sh $(ISO_PATH)
+	bash ./tests/qemu/check_m3.sh $(ISO_PATH)
 
 run-gui: iso
 	$(QEMU) -machine q35 -cpu qemu64,+smep,+smap -m 256M -no-reboot -no-shutdown -serial stdio -cdrom $(ISO_PATH)

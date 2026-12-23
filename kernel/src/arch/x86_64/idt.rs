@@ -94,11 +94,15 @@ pub struct InterruptFrame {
     pub ss: u64,
 }
 
+pub const TIMER_TICK_VECTOR: u8 = 0x30;
 pub const TEST_SELF_IPI_VECTOR: u8 = 0x40;
 pub const SPURIOUS_VECTOR: u8 = 0xFF;
 
 static SPURIOUS_COUNT: AtomicU64 = AtomicU64::new(0);
 static SELF_IPI_COUNT: AtomicU64 = AtomicU64::new(0);
+static TICK_COUNT: AtomicU64 = AtomicU64::new(0);
+/// [first tick rdtsc, last tick rdtsc] — minimal atomic timestamp array.
+static TICK_TSCS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 pub fn spurious_count() -> u64 {
     SPURIOUS_COUNT.load(Ordering::Relaxed)
@@ -106,6 +110,17 @@ pub fn spurious_count() -> u64 {
 
 pub fn self_ipi_count() -> u64 {
     SELF_IPI_COUNT.load(Ordering::Relaxed)
+}
+
+pub fn tick_count() -> u64 {
+    TICK_COUNT.load(Ordering::Relaxed)
+}
+
+/// Delta between the first and last tick `rdtsc` values.
+pub fn tick_tsc_delta() -> u64 {
+    TICK_TSCS[1]
+        .load(Ordering::Relaxed)
+        .saturating_sub(TICK_TSCS[0].load(Ordering::Relaxed))
 }
 
 extern "C" {
@@ -527,6 +542,17 @@ extern "C" fn interrupt_dispatch(frame: &InterruptFrame) {
 
     if vector == TEST_SELF_IPI_VECTOR {
         SELF_IPI_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+
+    // Periodic LAPIC tick handler: minimal work only — atomic counter, rdtsc
+    // into the last position of a small atomic array, and EOI below.
+    if vector == TIMER_TICK_VECTOR {
+        let n = TICK_COUNT.fetch_add(1, Ordering::Relaxed);
+        let now = super::cpu::rdtsc();
+        if n == 0 {
+            TICK_TSCS[0].store(now, Ordering::Relaxed);
+        }
+        TICK_TSCS[1].store(now, Ordering::Relaxed);
     }
 
     // SAFETY: Called from interrupt context for a LAPIC-delivered vector.

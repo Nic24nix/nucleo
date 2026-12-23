@@ -27,6 +27,17 @@ pub fn enable_irqs() {
     }
 }
 
+/// Runs an infinite `sti; hlt` loop (for M3 after the smoke test passes).
+pub fn sti_hlt_loop() -> ! {
+    loop {
+        // SAFETY: Called after IDT and periodic tick handler are installed;
+        // `sti` enables IRQs on the BSP and `hlt` wakes on the next interrupt.
+        unsafe {
+            asm!("sti", "hlt", options(nomem, nostack));
+        }
+    }
+}
+
 /// Halts the CPU indefinitely with interrupts disabled.
 pub fn halt_loop() -> ! {
     disable_irqs();

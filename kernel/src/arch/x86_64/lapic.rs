@@ -18,8 +18,16 @@ const REG_VERSION: u32 = 0x030;
 const REG_EOI: u32 = 0x0B0;
 const REG_SVR: u32 = 0x0F0;
 const REG_ISR_BASE: u32 = 0x100;
+const REG_TIMER_LVT: u32 = 0x320;
+const REG_TIMER_INITIAL: u32 = 0x380;
+const REG_TIMER_CURRENT: u32 = 0x390;
+const REG_TIMER_DIV: u32 = 0x3E0;
 const REG_ICR_LOW: u32 = 0x300;
 const REG_ICR_HIGH: u32 = 0x310;
+
+const TIMER_DIV_FIXED: u32 = 0b0011; // divide by 16
+const TIMER_LVT_PERIODIC: u32 = 0b01 << 17;
+const TIMER_LVT_MASKED: u32 = 1 << 16;
 
 const SVR_ENABLE: u32 = 1 << 8;
 const SPURIOUS_VECTOR: u32 = 0xFF;
@@ -143,6 +151,50 @@ impl Lapic {
             core::hint::spin_loop();
         }
         panic!("M3: LAPIC self-IPI delivery pending timeout");
+    }
+
+    /// Calibrates the LAPIC timer against `monotonic_ns` (HPET or PIT-calibrated
+    /// TSC) over a ~`period_ns` window with a fixed divisor, then starts periodic
+    /// delivery on `vector`. Must be called on BSP with IF=0.
+    pub fn start_periodic_tick(&mut self, vector: u8, period_ns: u64) -> u32 {
+        self.write(REG_TIMER_DIV, TIMER_DIV_FIXED);
+        // Start masked so no interrupt fires during calibration.
+        self.write(
+            REG_TIMER_LVT,
+            TIMER_LVT_PERIODIC | TIMER_LVT_MASKED | (vector as u32),
+        );
+        self.write(REG_TIMER_INITIAL, u32::MAX);
+
+        let start = crate::arch::time::monotonic_ns();
+        let deadline = start.saturating_add(period_ns);
+        for _ in 0..500_000_000 {
+            if crate::arch::time::monotonic_ns() >= deadline {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        let elapsed = crate::arch::time::monotonic_ns().saturating_sub(start);
+        if elapsed < period_ns / 2 {
+            panic!(
+                "M3: LAPIC timer calibration clock stalled (elapsed={})",
+                elapsed
+            );
+        }
+        let current = self.read(REG_TIMER_CURRENT);
+        let ticks = u32::MAX.wrapping_sub(current);
+        if ticks == 0 {
+            panic!("M3: LAPIC timer calibration produced zero ticks");
+        }
+
+        // Reload with the calibrated period and unmask the timer interrupt.
+        self.write(REG_TIMER_INITIAL, ticks);
+        self.write(REG_TIMER_LVT, TIMER_LVT_PERIODIC | (vector as u32));
+        crate::kinfo!(
+            "M3: lapic timer ticks_per_10ms={} divisor=16 vector={:#04x}",
+            ticks,
+            vector
+        );
+        ticks
     }
 }
 

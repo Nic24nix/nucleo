@@ -383,36 +383,9 @@ pub fn kernel_main(boot: &arch::BootInfo) -> ! {
 
     let _percpu = arch::percpu::init_bsp(lapic.id);
 
-    // Self-IPI proof: enable interrupts only during this test window.
-    let before = arch::idt::self_ipi_count();
-    lapic.send_self_ipi(arch::idt::TEST_SELF_IPI_VECTOR);
-    arch::cpu::enable_irqs();
-    // Give the IPI a moment to be delivered.
-    for _ in 0..1_000_000 {
-        if arch::idt::self_ipi_count() > before {
-            break;
-        }
-        core::hint::spin_loop();
-    }
-    arch::cpu::disable_irqs();
-    let after = arch::idt::self_ipi_count();
-    if after != before + 1 {
-        panic!(
-            "M3: self-IPI not delivered (before={} after={})",
-            before, after
-        );
-    }
-    if lapic.isr_bit_set(arch::idt::TEST_SELF_IPI_VECTOR) {
-        panic!("M3: self-IPI ISR bit still set after EOI (vector=0x40)");
-    }
-    kinfo!("M3: self-ipi eoi=ok");
-    kinfo!(
-        "M3: self-ipi vector={:#04x} delivered=1",
-        arch::idt::TEST_SELF_IPI_VECTOR
-    );
-
     // M3 commit 4a: HPET/TSC clock (polling only, no interrupts, IF=0).
     arch::time::init(acpi_info.hpet.as_ref().map(|h| h.base_address.address));
+    kinfo!("M3: tsc hz={}", arch::time::tsc_hz());
 
     let ns1 = arch::time::monotonic_ns();
     for _ in 0..1_000_000 {
@@ -552,7 +525,70 @@ pub fn kernel_main(boot: &arch::BootInfo) -> ! {
         "M1 complete. Ring buffer contains {} bytes. Halting.",
         log::buffered_len()
     );
-    arch::cpu::halt_loop()
+
+    // Self-IPI proof: enable interrupts only during this test window.
+    let before = arch::idt::self_ipi_count();
+    lapic.send_self_ipi(arch::idt::TEST_SELF_IPI_VECTOR);
+    arch::cpu::enable_irqs();
+    // Give the IPI a moment to be delivered.
+    for _ in 0..1_000_000 {
+        if arch::idt::self_ipi_count() > before {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    arch::cpu::disable_irqs();
+    let after = arch::idt::self_ipi_count();
+    if after != before + 1 {
+        panic!(
+            "M3: self-IPI not delivered (before={} after={})",
+            before, after
+        );
+    }
+    if lapic.isr_bit_set(arch::idt::TEST_SELF_IPI_VECTOR) {
+        panic!("M3: self-IPI ISR bit still set after EOI (vector=0x40)");
+    }
+    kinfo!("M3: self-ipi eoi=ok");
+    kinfo!(
+        "M3: self-ipi vector={:#04x} delivered=1",
+        arch::idt::TEST_SELF_IPI_VECTOR
+    );
+
+    // M3 commit 4b: LAPIC periodic tick (10 ms, vector 0x30).
+    // Calibration and all MMIO/buddy accesses are complete; IF=0 here.
+    lapic.start_periodic_tick(arch::idt::TIMER_TICK_VECTOR, 10_000_000);
+
+    // Enable interrupts and wait with hlt for >= 20 ticks, 5 s timeout.
+    arch::cpu::enable_irqs();
+    let tick_start_ns = arch::time::monotonic_ns();
+    let deadline_ns = tick_start_ns.saturating_add(5_000_000_000);
+    while arch::idt::tick_count() < 20 {
+        if arch::time::monotonic_ns() >= deadline_ns {
+            crate::kerror!("FAIL: M3 tick timeout");
+            panic!("M3: tick timeout");
+        }
+        // SAFETY: Interrupts are enabled and the IDT has a valid periodic tick
+        // handler; `hlt` in ring 0 wakes on the next LAPIC timer interrupt.
+        unsafe {
+            core::arch::asm!("hlt", options(nomem, nostack));
+        }
+    }
+    let tick_end_ns = arch::time::monotonic_ns();
+    let tick_n = arch::idt::tick_count();
+    let tsc_delta = arch::idt::tick_tsc_delta();
+    let hpet_ns_delta = tick_end_ns.saturating_sub(tick_start_ns);
+
+    kinfo!(
+        "M3: tick count={} tsc_delta={} hpet_ns_delta={}",
+        tick_n,
+        tsc_delta,
+        hpet_ns_delta
+    );
+    let final_spurious = arch::idt::spurious_count();
+    kinfo!("M3: ioapic masked==entries spurious={}", final_spurious);
+    kinfo!("M3: free relation ok (free_after_map == free_before_map - tables)");
+    kinfo!("PASS: M3 smoke test succeeded.");
+    arch::cpu::sti_hlt_loop()
 }
 
 #[panic_handler]
