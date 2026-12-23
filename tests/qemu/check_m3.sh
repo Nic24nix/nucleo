@@ -135,10 +135,12 @@ if ! within_tol "$hpet_ns_delta" "$expected_hpet_ns"; then
     exit 1
 fi
 
-# 3. TSC/HPET coherence: tsc_delta / tsc_hz vs hpet_ns_delta within TOL.
+# 3. TSC/HPET coherence: tsc_delta spans first..last tick, i.e. (count-1)
+# intervals of 10 ms; compare tsc_delta / tsc_hz against that window within TOL.
 tsc_as_ns=$(( (tsc_delta * 1000000000) / tsc_hz ))
-if ! within_tol "$tsc_as_ns" "$hpet_ns_delta"; then
-    echo "FAIL: tsc_as_ns=$tsc_as_ns outside TOL=$TOL of hpet_ns_delta=$hpet_ns_delta"
+expected_tsc_ns=$(( (count - 1) * 10000000 ))
+if ! within_tol "$tsc_as_ns" "$expected_tsc_ns"; then
+    echo "FAIL: tsc_as_ns=$tsc_as_ns outside TOL=$TOL of expected_tsc_ns=$expected_tsc_ns (count-1 ticks)"
     exit 1
 fi
 
@@ -160,5 +162,5 @@ if [ "$ns2" -le "$ns1" ]; then
     exit 1
 fi
 
-echo "M3 relations: count=$count hpet_ns_delta=$hpet_ns_delta tsc_as_ns=$tsc_as_ns TOL=$TOL ioapic=$io_masked/$io_entries spurious=$final_spurious page_tables=$tables"
+echo "M3 relations: count=$count hpet_ns_delta=$hpet_ns_delta tsc_as_ns=$tsc_as_ns expected_tsc_ns=$expected_tsc_ns TOL=$TOL ioapic=$io_masked/$io_entries spurious=$final_spurious page_tables=$tables"
 echo "PASS: M3 smoke test succeeded."
