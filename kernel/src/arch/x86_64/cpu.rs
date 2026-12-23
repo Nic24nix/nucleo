@@ -131,6 +131,19 @@ pub fn read_gs_base() -> u64 {
     rdmsr(IA32_GS_BASE)
 }
 
+/// Reads the Time Stamp Counter (`RDTSC`).
+#[inline]
+pub fn rdtsc() -> u64 {
+    let lo: u32;
+    let hi: u32;
+    // SAFETY: RDTSC is a privileged-free architectural instruction; serializing
+    // is not required for approximate frequency calibration / monotonic time.
+    unsafe {
+        asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags));
+    }
+    ((hi as u64) << 32) | (lo as u64)
+}
+
 /// Enables `EFER.NXE` when needed.
 ///
 /// Returns `true` when the bit was changed, `false` when it was already set.

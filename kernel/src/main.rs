@@ -411,6 +411,21 @@ pub fn kernel_main(boot: &arch::BootInfo) -> ! {
         arch::idt::TEST_SELF_IPI_VECTOR
     );
 
+    // M3 commit 4a: HPET/TSC clock (polling only, no interrupts, IF=0).
+    arch::time::init(acpi_info.hpet.as_ref().map(|h| h.base_address.address));
+
+    let ns1 = arch::time::monotonic_ns();
+    for _ in 0..1_000_000 {
+        core::hint::spin_loop();
+    }
+    let ns2 = arch::time::monotonic_ns();
+    kinfo!(
+        "M3: monotonic ns1={} ns2={} advances={}",
+        ns1,
+        ns2,
+        if ns2 > ns1 { "yes" } else { "no" }
+    );
+
     // -------- selftest -------------------------------------------------------
     let (initial_free, a, b, c, after_free) = arch::paging::with_buddy(|buddy| {
         let initial_free = buddy.free_frames();

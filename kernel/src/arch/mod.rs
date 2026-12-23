@@ -8,7 +8,7 @@ mod x86_64;
 
 #[cfg(target_arch = "x86_64")]
 pub use self::x86_64::{
-    acpi, cpu, idt, init_early, ioapic, lapic, paging, percpu, pic, serial, ARCH_NAME,
+    acpi, cpu, idt, init_early, ioapic, lapic, paging, percpu, pic, serial, time, ARCH_NAME,
 };
 
 #[cfg(not(target_arch = "x86_64"))]
