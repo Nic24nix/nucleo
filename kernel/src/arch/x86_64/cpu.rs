@@ -32,8 +32,9 @@ pub fn sti_hlt_loop() -> ! {
     loop {
         // SAFETY: Called after IDT and periodic tick handler are installed;
         // `sti` enables IRQs on the BSP and `hlt` wakes on the next interrupt.
+        // `nomem` is omitted because the tick handler writes TICK_COUNT/TICK_TSCS.
         unsafe {
-            asm!("sti", "hlt", options(nomem, nostack));
+            asm!("sti", "hlt", options(nostack));
         }
     }
 }

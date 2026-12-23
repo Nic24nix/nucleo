@@ -569,8 +569,9 @@ pub fn kernel_main(boot: &arch::BootInfo) -> ! {
         }
         // SAFETY: Interrupts are enabled and the IDT has a valid periodic tick
         // handler; `hlt` in ring 0 wakes on the next LAPIC timer interrupt.
+        // `nomem` is omitted because the tick handler writes TICK_COUNT/TICK_TSCS.
         unsafe {
-            core::arch::asm!("hlt", options(nomem, nostack));
+            core::arch::asm!("hlt", options(nostack));
         }
     }
     let tick_end_ns = arch::time::monotonic_ns();
