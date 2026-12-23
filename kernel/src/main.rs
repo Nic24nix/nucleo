@@ -402,6 +402,10 @@ pub fn kernel_main(boot: &arch::BootInfo) -> ! {
             before, after
         );
     }
+    if lapic.isr_bit_set(arch::idt::TEST_SELF_IPI_VECTOR) {
+        panic!("M3: self-IPI ISR bit still set after EOI (vector=0x40)");
+    }
+    kinfo!("M3: self-ipi eoi=ok");
     kinfo!(
         "M3: self-ipi vector={:#04x} delivered=1",
         arch::idt::TEST_SELF_IPI_VECTOR

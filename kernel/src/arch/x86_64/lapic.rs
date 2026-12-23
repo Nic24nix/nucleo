@@ -17,6 +17,7 @@ const REG_ID: u32 = 0x020;
 const REG_VERSION: u32 = 0x030;
 const REG_EOI: u32 = 0x0B0;
 const REG_SVR: u32 = 0x0F0;
+const REG_ISR_BASE: u32 = 0x100;
 const REG_ICR_LOW: u32 = 0x300;
 const REG_ICR_HIGH: u32 = 0x310;
 
@@ -116,6 +117,12 @@ impl Lapic {
     pub fn write(&mut self, reg: u32, value: u32) {
         // SAFETY: Same as read; aligned u32 MMIO write to LAPIC register.
         unsafe { ptr::write_volatile(self.base.byte_add(reg as usize), value) }
+    }
+
+    pub fn isr_bit_set(&self, vector: u8) -> bool {
+        let reg = REG_ISR_BASE + ((vector as u32 / 32) * 0x10);
+        let bit = (vector % 32) as u32;
+        (self.read(reg) & (1u32 << bit)) != 0
     }
 
     pub fn send_self_ipi(&mut self, vector: u8) {
