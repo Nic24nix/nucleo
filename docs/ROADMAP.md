@@ -33,14 +33,16 @@ Cada milestone termina obrigatoriamente com:
 - **Fora deste fecho do M2 (fase posterior):** paging W^X/NX com PML4 própria, PAT/WC,
   heap/`#[global_allocator]`, SMEP/SMAP, mapeamento explícito de ACPI/RSDP e o teste de `#PF` em `.rodata`.
 
-## M3 — Interrupções, Tempo e `PerCpu` inicial
-- Estrutura **`PerCpu`** (1 CPU, BSP) com `GS_BASE`, `current_thread`, `preempt_count` e `tss`.
-- Desativar PIC 8259 legado.
+## M3 — Interrupções, Tempo e `PerCpu` inicial — CONCLUÍDO
+- Paging W^X/NX, PML4 própria do kernel, HHDM em runtime, PAT com WC e janela MMIO UC (`arch/x86_64/paging.rs`).
+- Estrutura **`PerCpu`** (1 CPU, BSP) instalada via `IA32_GS_BASE`, com `cpu_id`, `apic_id`, `current_thread`, `preempt_count` e `tss` (`arch/x86_64/percpu.rs`).
+- PIC 8259 legado mascarado (`0x21`/`0xA1 = 0xFF` com readback).
 - Parser ACPI mínimo: RSDP (mapeado explicitamente) → RSDT/XSDT → MADT + HPET (`arch/x86_64/acpi.rs`).
-- Mapeamento MMIO explícito e inicialização de LAPIC e IOAPIC (`arch/x86_64/apic.rs`).
-- Relógio monotónico via HPET com fallback TSC (`arch/x86_64/hpet.rs`).
-- Calibração do timer LAPIC (tick preemptivo de 10 ms).
-- **Critério de saída:** QEMU mostra ticks periódicos com timestamps monotónicos crescentes em ms e contagem exata de interrupções.
+- Mapeamento MMIO explícito e inicialização de LAPIC e IOAPIC (`lapic.rs`, `ioapic.rs`); IDT para vetores `32..=255` com EOI e prova de self-IPI (vetor `0x40`) com verificação de limpeza do bit ISR (`idt.rs`).
+- Relógio monotónico via HPET (validação de `period_fs`, contador 32/64 bits com acumulador) e calibração/fallback TSC via PIT canal 2 em polling (`hpet.rs`, `time.rs`, `mm/time.rs`).
+- Timer LAPIC periódico calibrado contra o relógio monotónico: divisor `/16`, tick de 10 ms, vetor `0x30`; handler mínimo (contador atómico + `rdtsc` + EOI), **sem scheduler nem preempção**.
+- **Critério de saída atingido:** `check_m3.sh` (failsafe 60 s, `TOL=4`) verifica avanço de ticks, coerência HPET/TSC na janela `(count-1)*10 ms`, IOAPIC totalmente mascarado sem espúrios, relação de frames de tabelas de página e monotonicidade; `make run-headless` passa `check_m1.sh`, `check_m2.sh` e `check_m3.sh`.
+- **Limitações conhecidas:** ver `AGENTS.md` (alias HHDM RW do kernel, frames de tabelas leaked, ramos NXE/WP não exercitados, requisito de leitura do HPET de 32 bits).
 
 ## M4 — Scheduler + Threads de Kernel
 - Primitivas de sincronização: `SpinLock` (desativa preempção via `PerCpu.preempt_count`), `IrqSpinLock`, `Mutex`, `Semaphore` (`lib/sync.rs`).

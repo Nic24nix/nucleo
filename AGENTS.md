@@ -20,7 +20,11 @@ Não contradigas estes docs sem avisar o utilizador.
   memory map/HHDM e int3 (#BP) recuperado sem triple fault.
 - M2 CONCLUÍDO: memory map normalizado, buddy PMM integrado no boot com carve-out de
   metadados e selftest no QEMU (`check_m2.sh` termina ao ver PASS).
-- PRÓXIMO: M3 (interrupções, tempo e `PerCpu` inicial).
+- M3 CONCLUÍDO: PML4 própria W^X/NX, PIC mascarado, LAPIC/IOAPIC, IDT com self-IPI e
+  `PerCpu` via `GS_BASE`; relógio monotónico HPET/TSC (calibração ~10 ms com fallback PIT);
+  tick LAPIC periódico de 10 ms (vetor `0x30`) sem scheduler nem preempção;
+  `check_m3.sh` termina ao ver PASS (`make run-headless` corre M1→M2→M3).
+- PRÓXIMO: M4 (scheduler + threads de kernel).
 
 ## Limitações conhecidas do M2
 - `BuddyAllocator::alloc` faz scan linear pelas listas de blocos livres (não é O(log n)).
@@ -30,7 +34,10 @@ Não contradigas estes docs sem avisar o utilizador.
 ## Limitações conhecidas do M3
 - O alias HHDM da região `ExecutableAndModules` é mapeado como `RW-NX` (como as restantes regiões HHDM). O mapeamento alto do kernel é W^X (`.text` RO-X, `.rodata` RO-NX, `.data/.bss` RW-NX), mas o alias HHDM físico da mesma memória continua gravável; enfraquece W^X via HHDM. Rever quando houver necessidade de escrever por HHDM (ou mudar para RO-NX).
 - Os ramos de ativação de `EFER.NXE` e `CR0.WP` existem, mas não são exercitados no QEMU atual (`M3: EFER.NXE=already set CR0.WP=already set`).
-- Frames de tabelas de paginação M3 e o frame de prova pós-`CR3` são intencionalmente leaked (sem free).
+- Frames de tabelas de paginação M3 e o frame de prova pós-`CR3` são intencionalmente leaked (nunca libertados; política no-free do M3).
+- Com um HPET de contador de 32 bits e `period_fs=10_000_000` (10 ns/tick), o contador
+  dá a volta em ~43 s (`2^32 * 10 ns ≈ 42,95 s`): `monotonic_ns()` tem de ser chamado
+  pelo menos uma vez nesse intervalo para o acumulador não perder uma volta completa.
 - O handler do tick periódico do LAPIC (vetor `0x30`, 10 ms) é mínimo de propósito: apenas
   incrementa um contador atómico, guarda `rdtsc` na última posição de um pequeno array atómico
   (`[first, last]`) e envia EOI. Não chama `monotonic_ns`, não faz log e não usa o buddy.
