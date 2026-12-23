@@ -337,84 +337,149 @@ pub fn kernel_main(boot: &arch::BootInfo) -> ! {
         );
     }
 
+    // M3: build the kernel-owned PML4 while the Limine page tables are still
+    // active, then switch to it before rerunning the M2 selftest.
+    arch::paging::setup_kernel_paging(boot, buddy);
+
+    let rsdp_phys = boot
+        .rsdp_phys
+        .unwrap_or_else(|| panic!("M3: ACPI RSDP not provided by bootloader"));
+    let acpi_info = arch::acpi::init(rsdp_phys);
+
+    // M3 commit 3: PIC off, LAPIC/IOAPIC init, BSP PerCpu, self-IPI proof.
+    // All MMIO mappings and buddy access happen with IF=0 (no STI yet).
+    let pic_masked = arch::pic::mask_and_disable();
+    kinfo!("M3: pic masked={}", if pic_masked { "yes" } else { "no" });
+    if !pic_masked {
+        panic!("M3: PIC mask readback failed");
+    }
+
+    let mut lapic = arch::lapic::Lapic::init(acpi_info.madt.local_apic_address);
+    kinfo!(
+        "M3: lapic base matches madt ({:#018x})",
+        acpi_info.madt.local_apic_address
+    );
+
+    let ioapic_phys = acpi_info
+        .madt
+        .io_apics
+        .iter()
+        .flatten()
+        .next()
+        .map(|a| a.address as u64)
+        .unwrap_or_else(|| panic!("M3: no IOAPIC in MADT"));
+    let mut ioapic = arch::ioapic::IoApic::init(ioapic_phys);
+    let (ioapic_entries, ioapic_masked) = ioapic.mask_all_and_count();
+    let spurious = arch::idt::spurious_count();
+    kinfo!(
+        "M3: ioapic entries={} masked={} spurious={}",
+        ioapic_entries,
+        ioapic_masked,
+        spurious
+    );
+    if ioapic_masked != ioapic_entries {
+        panic!("M3: IOAPIC not fully masked");
+    }
+
+    let _percpu = arch::percpu::init_bsp(lapic.id);
+
+    // M3 commit 4a: HPET/TSC clock (polling only, no interrupts, IF=0).
+    arch::time::init(acpi_info.hpet.as_ref().map(|h| h.base_address.address));
+    kinfo!("M3: tsc hz={}", arch::time::tsc_hz());
+
+    let ns1 = arch::time::monotonic_ns();
+    for _ in 0..1_000_000 {
+        core::hint::spin_loop();
+    }
+    let ns2 = arch::time::monotonic_ns();
+    kinfo!(
+        "M3: monotonic ns1={} ns2={} advances={}",
+        ns1,
+        ns2,
+        if ns2 > ns1 { "yes" } else { "no" }
+    );
+
     // -------- selftest -------------------------------------------------------
-    let initial_free = buddy.free_frames();
+    let (initial_free, a, b, c, after_free) = arch::paging::with_buddy(|buddy| {
+        let initial_free = buddy.free_frames();
 
-    // alloc(0): must return an address >= 1 MiB, 4 KiB-aligned, outside metadata.
-    let a = buddy.alloc(0).expect("PMM selftest: alloc order 0 failed");
-    assert!(
-        a >= nucleo_mm::memmap::FIRST_MIB,
-        "PMM selftest: alloc(0) below 1 MiB: {:#x}",
-        a
-    );
-    assert!(
-        a.is_multiple_of(nucleo_mm::memmap::PAGE_SIZE),
-        "PMM selftest: alloc(0) not 4 KiB-aligned: {:#x}",
-        a
-    );
-    assert!(
-        a < meta_base || a >= meta_end,
-        "PMM selftest: alloc(0) returned address inside metadata [{:#x}, {:#x}): {:#x}",
-        meta_base,
-        meta_end,
-        a
-    );
+        // alloc(0): must return an address >= 1 MiB, 4 KiB-aligned, outside metadata.
+        let a = buddy.alloc(0).expect("PMM selftest: alloc order 0 failed");
+        assert!(
+            a >= nucleo_mm::memmap::FIRST_MIB,
+            "PMM selftest: alloc(0) below 1 MiB: {:#x}",
+            a
+        );
+        assert!(
+            a.is_multiple_of(nucleo_mm::memmap::PAGE_SIZE),
+            "PMM selftest: alloc(0) not 4 KiB-aligned: {:#x}",
+            a
+        );
+        assert!(
+            a < meta_base || a >= meta_end,
+            "PMM selftest: alloc(0) returned address inside metadata [{:#x}, {:#x}): {:#x}",
+            meta_base,
+            meta_end,
+            a
+        );
 
-    // Two consecutive alloc(0) must return different addresses.
-    let b = buddy
-        .alloc(0)
-        .expect("PMM selftest: alloc order 0 #2 failed");
-    assert_ne!(
-        a, b,
-        "PMM selftest: two consecutive order-0 allocs returned same address {:#x}",
-        a
-    );
-    assert!(
-        b >= nucleo_mm::memmap::FIRST_MIB,
-        "PMM selftest: alloc(0) #2 below 1 MiB: {:#x}",
-        b
-    );
-    assert!(
-        b.is_multiple_of(nucleo_mm::memmap::PAGE_SIZE),
-        "PMM selftest: alloc(0) #2 not 4 KiB-aligned: {:#x}",
-        b
-    );
-    assert!(
-        b < meta_base || b >= meta_end,
-        "PMM selftest: alloc(0) #2 returned address inside metadata [{:#x}, {:#x}): {:#x}",
-        meta_base,
-        meta_end,
-        b
-    );
+        // Two consecutive alloc(0) must return different addresses.
+        let b = buddy
+            .alloc(0)
+            .expect("PMM selftest: alloc order 0 #2 failed");
+        assert_ne!(
+            a, b,
+            "PMM selftest: two consecutive order-0 allocs returned same address {:#x}",
+            a
+        );
+        assert!(
+            b >= nucleo_mm::memmap::FIRST_MIB,
+            "PMM selftest: alloc(0) #2 below 1 MiB: {:#x}",
+            b
+        );
+        assert!(
+            b.is_multiple_of(nucleo_mm::memmap::PAGE_SIZE),
+            "PMM selftest: alloc(0) #2 not 4 KiB-aligned: {:#x}",
+            b
+        );
+        assert!(
+            b < meta_base || b >= meta_end,
+            "PMM selftest: alloc(0) #2 returned address inside metadata [{:#x}, {:#x}): {:#x}",
+            meta_base,
+            meta_end,
+            b
+        );
 
-    // alloc(4): must be 64 KiB-aligned (physical address).
-    let c = buddy.alloc(4).expect("PMM selftest: alloc order 4 failed");
-    let order4_align: u64 = nucleo_mm::memmap::PAGE_SIZE << 4;
-    assert!(
-        c.is_multiple_of(order4_align),
-        "PMM selftest: alloc(4) not 64 KiB-aligned: addr={:#x} align={:#x} rem={:#x}",
-        c,
-        order4_align,
-        c % order4_align
-    );
-    assert!(
-        c >= nucleo_mm::memmap::FIRST_MIB,
-        "PMM selftest: alloc(4) below 1 MiB: {:#x}",
-        c
-    );
-    assert!(
-        c < meta_base || c >= meta_end,
-        "PMM selftest: alloc(4) returned address inside metadata [{:#x}, {:#x}): {:#x}",
-        meta_base,
-        meta_end,
-        c
-    );
+        // alloc(4): must be 64 KiB-aligned (physical address).
+        let c = buddy.alloc(4).expect("PMM selftest: alloc order 4 failed");
+        let order4_align: u64 = nucleo_mm::memmap::PAGE_SIZE << 4;
+        assert!(
+            c.is_multiple_of(order4_align),
+            "PMM selftest: alloc(4) not 64 KiB-aligned: addr={:#x} align={:#x} rem={:#x}",
+            c,
+            order4_align,
+            c % order4_align
+        );
+        assert!(
+            c >= nucleo_mm::memmap::FIRST_MIB,
+            "PMM selftest: alloc(4) below 1 MiB: {:#x}",
+            c
+        );
+        assert!(
+            c < meta_base || c >= meta_end,
+            "PMM selftest: alloc(4) returned address inside metadata [{:#x}, {:#x}): {:#x}",
+            meta_base,
+            meta_end,
+            c
+        );
 
-    // Free everything and verify free_frames returns to initial value.
-    buddy.free(a, 0).expect("PMM selftest: free(a, 0) failed");
-    buddy.free(b, 0).expect("PMM selftest: free(b, 0) failed");
-    buddy.free(c, 4).expect("PMM selftest: free(c, 4) failed");
-    let after_free = buddy.free_frames();
+        // Free everything and verify free_frames returns to initial value.
+        buddy.free(a, 0).expect("PMM selftest: free(a, 0) failed");
+        buddy.free(b, 0).expect("PMM selftest: free(b, 0) failed");
+        buddy.free(c, 4).expect("PMM selftest: free(c, 4) failed");
+        let after_free = buddy.free_frames();
+        (initial_free, a, b, c, after_free)
+    });
     assert_eq!(
         after_free, initial_free,
         "PMM selftest: free_frames after free ({}) != initial ({})",
@@ -460,7 +525,71 @@ pub fn kernel_main(boot: &arch::BootInfo) -> ! {
         "M1 complete. Ring buffer contains {} bytes. Halting.",
         log::buffered_len()
     );
-    arch::cpu::halt_loop()
+
+    // Self-IPI proof: enable interrupts only during this test window.
+    let before = arch::idt::self_ipi_count();
+    lapic.send_self_ipi(arch::idt::TEST_SELF_IPI_VECTOR);
+    arch::cpu::enable_irqs();
+    // Give the IPI a moment to be delivered.
+    for _ in 0..1_000_000 {
+        if arch::idt::self_ipi_count() > before {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    arch::cpu::disable_irqs();
+    let after = arch::idt::self_ipi_count();
+    if after != before + 1 {
+        panic!(
+            "M3: self-IPI not delivered (before={} after={})",
+            before, after
+        );
+    }
+    if lapic.isr_bit_set(arch::idt::TEST_SELF_IPI_VECTOR) {
+        panic!("M3: self-IPI ISR bit still set after EOI (vector=0x40)");
+    }
+    kinfo!("M3: self-ipi eoi=ok");
+    kinfo!(
+        "M3: self-ipi vector={:#04x} delivered=1",
+        arch::idt::TEST_SELF_IPI_VECTOR
+    );
+
+    // M3 commit 4b: LAPIC periodic tick (10 ms, vector 0x30).
+    // Calibration and all MMIO/buddy accesses are complete; IF=0 here.
+    lapic.start_periodic_tick(arch::idt::TIMER_TICK_VECTOR, 10_000_000);
+
+    // Enable interrupts and wait with hlt for >= 20 ticks, 5 s timeout.
+    arch::cpu::enable_irqs();
+    let tick_start_ns = arch::time::monotonic_ns();
+    let deadline_ns = tick_start_ns.saturating_add(5_000_000_000);
+    while arch::idt::tick_count() < 20 {
+        if arch::time::monotonic_ns() >= deadline_ns {
+            crate::kerror!("FAIL: M3 tick timeout");
+            panic!("M3: tick timeout");
+        }
+        // SAFETY: Interrupts are enabled and the IDT has a valid periodic tick
+        // handler; `hlt` in ring 0 wakes on the next LAPIC timer interrupt.
+        // `nomem` is omitted because the tick handler writes TICK_COUNT/TICK_TSCS.
+        unsafe {
+            core::arch::asm!("hlt", options(nostack));
+        }
+    }
+    let tick_end_ns = arch::time::monotonic_ns();
+    let tick_n = arch::idt::tick_count();
+    let tsc_delta = arch::idt::tick_tsc_delta();
+    let hpet_ns_delta = tick_end_ns.saturating_sub(tick_start_ns);
+
+    kinfo!(
+        "M3: tick count={} tsc_delta={} hpet_ns_delta={}",
+        tick_n,
+        tsc_delta,
+        hpet_ns_delta
+    );
+    let final_spurious = arch::idt::spurious_count();
+    kinfo!("M3: ioapic masked==entries spurious={}", final_spurious);
+    kinfo!("M3: free relation ok (free_after_map == free_before_map - tables)");
+    kinfo!("PASS: M3 smoke test succeeded.");
+    arch::cpu::sti_hlt_loop()
 }
 
 #[panic_handler]

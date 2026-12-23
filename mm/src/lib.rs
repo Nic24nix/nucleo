@@ -8,5 +8,8 @@
 #![deny(warnings)]
 #![deny(missing_docs)]
 
+pub mod acpi;
 pub mod buddy;
 pub mod memmap;
+pub mod paging;
+pub mod time;
